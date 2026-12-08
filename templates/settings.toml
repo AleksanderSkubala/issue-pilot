@@ -14,3 +14,11 @@ agent_args = ["--yolo"]
 worktrees_dir = ""
 # Forward new PR review comments to the agent
 poll_comments = true
+# Move Linear issues forward: started -> working, PR opened -> review, PR merged -> merged.
+# Names are matched per team (case-insensitive); if a team names them differently, the state type is used.
+# Issues are never moved backwards (e.g. an issue already Done stays Done).
+linear_status = true
+linear_states = { working = "In Progress", review = "In Review", merged = "Done" }
+# When a PR is merged or closed: stop the agent, remove its worktree and herdr workspace (and the local
+# branch, if merged). A worktree with uncommitted changes or commits not in the PR is kept, and you're told.
+cleanup = true

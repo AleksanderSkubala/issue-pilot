@@ -93,13 +93,19 @@ The bot stays quiet unless you need to act or something changed state:
   Reply: [ENG-123] 1A (or any text)
   ```
   Answer with the tag and your choices, e.g. `[ENG-123] 1A` or free text.
-- **System notices**: 🚀 started, ↪️ moved to another repo, ✅ PR opened, ⚠️ herdr or the Hermes gateway is down, ❌ an agent couldn't start or move, or an issue matched no project.
+- **System notices**: 🚀 started, ↪️ moved to another repo, ✅ PR opened, ⚠️ PR closed without merge or a worktree kept during cleanup, ⚠️ herdr or the Hermes gateway is down, ❌ an agent couldn't start or move, or an issue matched no project.
 
 Progress is never pushed to you. Ask the bot ("status", "what's ENG-123 doing?") and it summarizes from `issue-pilot status` / `issue-pilot peek`.
 
 ## Issues that belong to another repo
 
 Each agent's brief lists all configured repos. If the ticket belongs elsewhere (common with microservices), the agent writes handoff notes and runs `issue-pilot move ENG-123 --project <name>` (or `--repo owner/name` for an unconfigured repo, which is added as a target-only project that never auto-matches). On the next poll the old agent is stopped, its pane and worktree are kept, and a new agent starts in the target repo with the notes. If the right repo is ambiguous, the agent asks instead.
+
+## Linear status and cleanup
+
+- **Linear status:** agent started → **In Progress**, PR opened → **In Review**, PR merged → **Done**. Issues only move forward, never back, so one already set to Done by Linear's GitHub integration is left alone. State names are configurable per install (`linear_states` in settings.toml). Turn this off with `linear_status = false`.
+- **Cleanup:** when a PR is merged or closed, the agent is stopped and its worktree and herdr workspace are removed. After a merge, the local branch is deleted too. A moved issue's old worktree is removed if it has no commits of its own. A worktree with uncommitted or untracked files, or with commits that aren't in the PR, is **kept**, and you get one Telegram notice. Turn this off with `cleanup = false`.
+- A PR closed without merging leaves the Linear status as is and sends you a notice.
 
 ## Using it
 
@@ -119,7 +125,7 @@ herdr must be running for new issues and review comments to be processed. If it 
 
 ## Configuration
 
-- `~/.config/issue-pilot/settings.toml`: notification target, your name, herdr session, agent kind and arguments (default `hermes --yolo`), worktree location.
+- `~/.config/issue-pilot/settings.toml`: notification target, your name, herdr session, agent kind and arguments (default `hermes --yolo`), worktree location, Linear status mapping, and cleanup.
 - `~/.config/issue-pilot/agent-brief.md`: the agent's instructions, i.e. the A–E workflow and the hard rules. Edit freely. Placeholders: `{{id}} {{title}} {{url}} {{description}} {{repo}} {{base}} {{branch}} {{worktree}} {{project_name}} {{known_projects}} {{adr_dir}} {{team}} {{project}} {{user_name}}`. After upgrading, `./install.sh --refresh-brief` picks up the new default brief.
 - **Per repo:** commit a `.issue-pilot.md` (or `AGENTS.md`) with repo-specific instructions such as test commands or conventions. The agent reads it during analysis.
 

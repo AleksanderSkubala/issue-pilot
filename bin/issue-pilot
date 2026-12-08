@@ -38,7 +38,9 @@ def run(cmd, check=True, cwd=None):
 
 def settings():
     s = {"notify": "telegram", "user_name": "your human", "herdr_session": "", "agent_kind": "hermes", "agent_args": ["--yolo"],
-         "worktrees_dir": "", "poll_comments": True}
+         "worktrees_dir": "", "poll_comments": True,
+         "linear_status": True, "linear_states": {"working": "In Progress", "review": "In Review", "merged": "Done"},
+         "cleanup": True}
     if SETTINGS.exists():
         s.update(tomllib.loads(SETTINGS.read_text()))
     return s
@@ -178,6 +180,49 @@ def get_issue(issue_id):
     return linear("query($id: String!) { issue(id: $id) { %s } }" % ISSUE_FIELDS, {"id": issue_id})["issue"]
 
 
+STATE_RANK = {"triage": 0, "backlog": 0, "unstarted": 0, "started": 1, "completed": 3, "canceled": 3, "duplicate": 3}
+
+
+def state_rank(st):
+    r = STATE_RANK.get(st["type"], 0)
+    return 2 if st["type"] == "started" and "review" in st["name"].lower() else r
+
+
+def linear_set_state(iid, stage):
+    """Move the Linear issue forward to stage working|review|merged. Never moves backwards. Returns new state name."""
+    s = settings()
+    if not s["linear_status"]:
+        return None
+    want = s["linear_states"].get(stage)
+    d = linear("query($id: String!) { issue(id: $id) { id state { name type } team { states { nodes { id name type position } } } } }",
+               {"id": iid})["issue"]
+    states = sorted(d["team"]["states"]["nodes"], key=lambda x: x["position"])
+    target = next((x for x in states if want and x["name"].lower() == want.lower()), None)
+    if not target:  # fall back by type when the team names its states differently
+        if stage == "merged":
+            target = next((x for x in states if x["type"] == "completed"), None)
+        else:
+            started = [x for x in states if x["type"] == "started"]
+            rv = [x for x in started if "review" in x["name"].lower()]
+            target = (rv[0] if rv else None) if stage == "review" else next((x for x in started if x not in rv), None)
+    if not target:
+        log(f"{iid}: no Linear state for '{stage}'")
+        return None
+    if state_rank(d["state"]) >= state_rank(target):
+        return None  # already there or further along
+    linear("mutation($id: String!, $s: String!) { issueUpdate(id: $id, input: { stateId: $s }) { success } }",
+           {"id": d["id"], "s": target["id"]})
+    log(f"{iid}: Linear {d['state']['name']} -> {target['name']}")
+    return target["name"]
+
+
+def try_linear(iid, stage):
+    try:
+        return linear_set_state(iid, stage)
+    except Exception as e:
+        log(f"{iid}: Linear status update failed: {e}")
+
+
 def match_project(issue):
     labels = {l["name"].lower() for l in issue["labels"]["nodes"]}
     for p in projects():
@@ -248,6 +293,7 @@ def dispatch(issue, p, st, handoff=None, moved_from=None):
     res = herdr("worktree", "create", "--workspace", ws, "--branch", iid,
                 "--base", f"origin/{base}", "--path", str(wt_path), "--label", iid, "--no-focus")
     pane = find_key(res, "pane_id")
+    wt_ws = (res.get("result", {}).get("workspace") or {}).get("workspace_id")
     if not pane:
         raise RuntimeError(f"worktree create returned no pane: {res}")
     name = agent_name(iid)
@@ -259,8 +305,9 @@ def dispatch(issue, p, st, handoff=None, moved_from=None):
     st["issues"][iid] = {"project": p["name"], "repo": p["repo"], "agent": name, "pane": pane,
                          "worktree": str(wt_path), "status": "analyzing", "title": issue["title"],
                          "pr": None, "seen_comments": [], "pending_comments": [],
-                         "moved_from": moved_from}
+                         "moved_from": moved_from, "workspace": wt_ws}
     (WAITING / iid).unlink(missing_ok=True)
+    try_linear(iid, "working")
     if moved_from:
         notify(f"[{iid}] ↪️ Moved from {moved_from['repo']} to {p['repo']}")
     else:
@@ -325,6 +372,7 @@ def agent_ready(name):
 
 def sync_issue(iid, rec, st):
     if rec["status"] in ("merged", "closed"):
+        finish(iid, rec, st)  # idempotent; retries cleanup that couldn't run yet
         return
     if not rec.get("pr"):
         r = run(["gh", "pr", "list", "--repo", rec["repo"], "--head", iid, "--state", "all",
@@ -337,14 +385,22 @@ def sync_issue(iid, rec, st):
         # comments that already exist when the PR is first seen are not "new"
         rec["seen_comments"] = [c["id"] for c in pr_comments(rec["repo"], prs[0]["number"])]
         log(f"{iid}: PR #{prs[0]['number']} found")
+        try_linear(iid, "review")
+        rec["linear_review"] = True
         notify(f"[{iid}] ✅ PR opened: {prs[0]['url']}")
         return
+    if not rec.get("linear_review"):  # catch up issues whose PR opened before status sync existed
+        try_linear(iid, "review")
+        rec["linear_review"] = True
     r = run(["gh", "pr", "view", str(rec["pr"]["number"]), "--repo", rec["repo"], "--json", "state"], check=False)
     state = json.loads(r.stdout)["state"] if r.returncode == 0 else "OPEN"
     if state in ("MERGED", "CLOSED"):
         rec["status"] = state.lower()
         (WAITING / iid).unlink(missing_ok=True)
         log(f"{iid}: PR {state}")
+        if state == "CLOSED":
+            notify(f"[{iid}] ⚠️ PR closed without merging. Linear status left as is.")
+        finish(iid, rec, st)
         return
     if not settings()["poll_comments"]:
         return
@@ -370,6 +426,79 @@ def sync_issue(iid, rec, st):
     rec["pending_comments"] = []
     rec["status"] = "addressing_review"
     log(f"{iid}: forwarded {len(pending)} comments")
+
+
+def workspace_for_path(path):
+    for d in all_dicts(herdr("workspace", "list")):
+        if (d.get("worktree") or {}).get("checkout_path") == str(path) and d.get("workspace_id"):
+            return d["workspace_id"]
+    return None
+
+
+def remove_worktree(path, ws, repo_path, branch, pr_head=None, delete_branch=False):
+    """Remove one worktree if it is safe. Returns None on success, else the reason it was kept."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    dirty = run(["git", "-C", str(path), "status", "--porcelain"], check=False).stdout.strip()
+    if dirty:
+        return "it has uncommitted or untracked changes"
+    head = run(["git", "-C", str(path), "rev-parse", "HEAD"], check=False).stdout.strip()
+    if pr_head and head != pr_head:
+        return "it has commits that aren't in the PR"
+    ws = ws or workspace_for_path(path)
+    if ws:
+        herdr("worktree", "remove", "--workspace", ws)  # also closes the workspace; refuses dirty trees
+    else:
+        run(["git", "-C", str(repo_path), "worktree", "remove", str(path)])
+    if delete_branch:
+        run(["git", "-C", str(repo_path), "branch", "-D", branch], check=False)
+    return None
+
+
+def finish(iid, rec, st):
+    """After merge/close: Linear -> Done (merge only), stop the agent, remove worktree(s)."""
+    if rec["status"] == "merged" and not rec.get("linear_done"):
+        try:
+            linear_set_state(iid, "merged")
+            rec["linear_done"] = True
+        except Exception as e:
+            log(f"{iid}: Linear status update failed: {e}")
+    if not settings()["cleanup"] or rec.get("cleaned"):
+        return
+    if not herdr_running():
+        return  # retry next tick
+    p = next((x for x in projects() if x["name"] == rec["project"]), None)
+    repo_path = expand(p["path"]) if p else Path(rec["worktree"]).parent.parent / Path(rec["worktree"]).parent.name.removesuffix(".worktrees")
+    r = run(["gh", "pr", "view", str(rec["pr"]["number"]), "--repo", rec["repo"], "--json", "headRefOid"], check=False)
+    pr_head = json.loads(r.stdout)["headRefOid"] if r.returncode == 0 else None
+    for key in ("ctrl+c", "ctrl+c"):
+        run(herdr_pre() + ["agent", "send-keys", rec["agent"], key], check=False)
+        time.sleep(1.5)
+    try:
+        kept = remove_worktree(rec["worktree"], rec.get("workspace"), repo_path, iid, pr_head,
+                               delete_branch=rec["status"] == "merged")
+    except Exception as e:
+        kept = str(e)
+    old = rec.get("moved_from")
+    if old and not rec.get("old_cleaned"):
+        op = next((x for x in projects() if x["name"] == old["project"]), None)
+        if op:
+            try:  # the pre-move worktree: removed only if clean and without commits of its own
+                base = op.get("base", "main")
+                extra = run(["git", "-C", old["worktree"], "log", "--oneline", f"origin/{base}..HEAD"], check=False).stdout.strip()
+                if not extra and not remove_worktree(old["worktree"], None, expand(op["path"]), iid, delete_branch=True):
+                    rec["old_cleaned"] = True
+            except Exception as e:
+                log(f"{iid}: old worktree cleanup failed: {e}")
+    if kept:
+        rec["cleaned"] = "kept"
+        notify(f"[{iid}] ⚠️ PR {rec['status']}, but its worktree was kept because {kept}:\n{rec['worktree']}\n"
+               f"Check it, then remove it in herdr or with: git worktree remove {rec['worktree']}")
+        log(f"{iid}: worktree kept ({kept})")
+    else:
+        rec["cleaned"] = True
+        log(f"{iid}: worktree removed")
 
 
 # ---------------------------------------------------------------- commands

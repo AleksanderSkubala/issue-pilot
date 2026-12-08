@@ -1,0 +1,116 @@
+# issue-pilot
+
+Assign yourself a Linear issue and an AI agent picks it up in its own git worktree, asks you questions on Telegram, writes an ADR, implements the change, and opens a PR. Then it keeps addressing your PR review comments until you merge.
+
+```
+Linear issue assigned to you
+   │  (polled every 2 min)
+   ▼
+herdr worktree named after the issue (e.g. ENG-123) ──► Hermes agent (--yolo) inside it
+   A. analyze ── questions? ──► Telegram "[ENG-123] ❓ …" ──► you reply "[ENG-123] …" ──► back to the agent
+   B. write ADR (existing ADR folder, else docs/adrs)
+   C. implement + test, signed commits
+   D. push, open PR ──► Telegram "[ENG-123] PR ready: …"
+   E. you comment on the PR ──► comments forwarded to the agent ──► back to C
+```
+
+It is a single Python script (stdlib only) that glues together:
+
+- **[Linear](https://linear.app)**: the trigger (issues assigned to you)
+- **[herdr](https://herdr.dev)**: one workspace per project, one worktree tab per issue, so you can watch every agent
+- **[Hermes Agent](https://github.com/NousResearch/hermes-agent)**: the coding agent in each worktree, plus the Telegram bot (`hermes gateway`) you talk to
+- **[GitHub CLI](https://cli.github.com)**: PR state and review comments
+
+It is project-agnostic: projects are a few lines in a config file, and it can serve several repos at once.
+
+## Requirements
+
+- Linux with systemd (user services), Python ≥ 3.11, git
+- `herdr` ([install](https://herdr.dev/docs/installation/))
+- `hermes` with a working model provider and the Telegram gateway set up (`hermes gateway setup`, then `hermes gateway install`). Its `TELEGRAM_ALLOWED_USERS` should contain only you.
+- `gh`, logged in (`gh auth login`, then `gh auth setup-git`)
+- A Linear personal API key in `~/.hermes/.env` as `LINEAR_API_KEY=lin_api_…`
+- git `user.name` / `user.email` set. If your repos require signed commits, set up commit signing (see below).
+
+## Install
+
+```sh
+git clone https://github.com/AleksanderSkubala/issue-pilot ~/code/issue-pilot
+cd ~/code/issue-pilot
+./install.sh --chat-id <your Telegram user id> --name "<your first name>"
+```
+
+`install.sh` is idempotent and never overwrites your config. It:
+
+1. links `~/.local/bin/issue-pilot` to the repo, so `git pull` upgrades it
+2. creates `~/.config/issue-pilot/{settings.toml,projects.toml,agent-brief.md}` from `templates/`
+3. appends the Telegram routing instructions to `~/.hermes/SOUL.md` and allowlists `issue-pilot reply` / `issue-pilot status` in Hermes
+4. installs herdr's Hermes integration and enables the `issue-pilot.timer` systemd user timer (every 2 minutes)
+
+Your Telegram user ID: message [@userinfobot](https://t.me/userinfobot).
+
+## Add a project
+
+```sh
+issue-pilot add --repo acme/web-app --base main --team ENG
+# narrower matching:  --linear-project "Web"  --label agent   (all given must match)
+# optional:           --path ~/src/web  --adr-dir docs/decisions  --name web
+```
+
+This adds a block to `~/.config/issue-pilot/projects.toml` and clones the repo (default `~/code/<repo>`). Then start `herdr` and assign yourself an issue.
+
+Issues that were already assigned to you when issue-pilot first ran are ignored. Start one by hand with `issue-pilot start ENG-123`. Assigned issues that match no project get a one-time Telegram note and are otherwise ignored.
+
+## Using it
+
+| You want to… | Do |
+|---|---|
+| Answer an agent's question | Reply to the bot on Telegram starting with the tag: `[ENG-123] use the existing endpoint` |
+| Request changes | Comment on the PR (inline or conversation). Comments are forwarded within ~2 min. |
+| See what's going on | `issue-pilot status`, or ask the bot "what are the agents doing?", or look at herdr |
+| Start an issue manually | `issue-pilot start ENG-123 [--project web]` |
+| Restart a dead agent | `issue-pilot resume ENG-123` (reopens its worktree, the agent picks up where it left off) |
+| Run a poll now | `issue-pilot tick` |
+| Read the log | `~/.local/state/issue-pilot/issue-pilot.log`, `journalctl --user -u issue-pilot` |
+
+herdr must be running for new issues and review comments to be processed. If it isn't, issue-pilot holds the work and reminds you on Telegram at most once an hour.
+
+## Configuration
+
+- `~/.config/issue-pilot/settings.toml`: notification target, your name, herdr session, agent kind and arguments (default `hermes --yolo`), worktree location.
+- `~/.config/issue-pilot/agent-brief.md`: the agent's instructions, i.e. the A–E workflow and the hard rules. Edit freely. Placeholders: `{{id}} {{title}} {{url}} {{description}} {{repo}} {{base}} {{branch}} {{worktree}} {{adr_dir}} {{team}} {{project}} {{user_name}}`.
+- **Per repo:** commit a `.issue-pilot.md` (or `AGENTS.md`) with repo-specific instructions such as test commands or conventions. The agent reads it during analysis.
+
+Agents mark their own PR comments with a leading 🤖 so they aren't re-forwarded as review feedback.
+
+## Signed commits
+
+If branch protection requires signed commits, use an SSH signing key on the machine running the agents:
+
+```sh
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519_signing -C "git-signing $(hostname)"
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519_signing.pub
+git config --global commit.gpgsign true
+gh auth refresh -h github.com -s admin:ssh_signing_key
+gh ssh-key add ~/.ssh/id_ed25519_signing.pub --type signing --title "git-signing $(hostname)"
+```
+
+Your `user.email` must be a verified email on your GitHub account. The `<id>+<login>@users.noreply.github.com` address works.
+
+## Safety
+
+The agent runs with `--yolo`: it executes commands without asking. The brief restricts it to pushing only its own issue branch, with no force-pushes, no merging, and no changes outside its worktree. These are instructions, not a sandbox, so run it on a machine and account you're comfortable giving an autonomous agent. Keep `TELEGRAM_ALLOWED_USERS` limited to yourself, because anyone who can message the bot can steer the agents.
+
+## Uninstall
+
+```sh
+systemctl --user disable --now issue-pilot.timer
+rm ~/.config/systemd/user/issue-pilot.{service,timer} ~/.local/bin/issue-pilot
+# optional: rm -r ~/.config/issue-pilot ~/.local/state/issue-pilot, and remove the
+# "issue-pilot routing" section from ~/.hermes/SOUL.md and the allowlist entries from ~/.hermes/config.yaml
+```
+
+## License
+
+MIT

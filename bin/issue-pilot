@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""issue-pilot: Linear issue -> herdr worktree -> Hermes agent -> PR -> review loop.
+
+Project-agnostic. Projects live in ~/.config/issue-pilot/projects.toml.
+Run `issue-pilot --help` for commands.
+"""
+import argparse, fcntl, json, os, re, subprocess, sys, time, tomllib, urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CONF_DIR = HOME / ".config/issue-pilot"
+PROJECTS = CONF_DIR / "projects.toml"
+SETTINGS = CONF_DIR / "settings.toml"
+BRIEF_TPL = CONF_DIR / "agent-brief.md"
+STATE_DIR = HOME / ".local/state/issue-pilot"
+STATE = STATE_DIR / "state.json"
+LOG = STATE_DIR / "issue-pilot.log"
+BOT_MARK = "🤖"  # PR comments starting with this are the agent's own and are ignored
+
+
+# ---------------------------------------------------------------- utilities
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, file=sys.stderr)
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def run(cmd, check=True, cwd=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"{' '.join(map(str, cmd))} failed ({p.returncode}): {p.stderr.strip() or p.stdout.strip()}")
+    return p
+
+
+def settings():
+    s = {"notify": "telegram", "user_name": "your human", "herdr_session": "", "agent_kind": "hermes", "agent_args": ["--yolo"],
+         "worktrees_dir": "", "poll_comments": True}
+    if SETTINGS.exists():
+        s.update(tomllib.loads(SETTINGS.read_text()))
+    return s
+
+
+def projects():
+    if not PROJECTS.exists():
+        return []
+    return tomllib.loads(PROJECTS.read_text()).get("project", [])
+
+
+def load_state():
+    if STATE.exists():
+        return json.loads(STATE.read_text())
+    return {"baseline_done": False, "seen": [], "issues": {}, "notified": {}}
+
+
+def save_state(st):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=2))
+    tmp.replace(STATE)
+
+
+def env_from_hermes(key):
+    if os.environ.get(key):
+        return os.environ[key]
+    envf = HOME / ".hermes/.env"
+    if envf.exists():
+        for line in envf.read_text().splitlines():
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    sys.exit(f"{key} not set (env or ~/.hermes/.env)")
+
+
+def notify(text):
+    target = settings()["notify"]
+    p = run(["hermes", "send", "-q", "-t", target, text], check=False)
+    if p.returncode != 0:
+        log(f"notify failed: {p.stderr.strip()}")
+
+
+def herdr(*args):
+    s = settings()
+    cmd = ["herdr"] + (["--session", s["herdr_session"]] if s["herdr_session"] else []) + list(args)
+    p = run(cmd)
+    out = p.stdout.strip()
+    try:
+        return json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        return {"raw": out}
+
+
+def herdr_running():
+    s = settings()
+    cmd = ["herdr"] + (["--session", s["herdr_session"]] if s["herdr_session"] else []) + ["workspace", "list"]
+    return run(cmd, check=False).returncode == 0
+
+
+
+def deliver(name, text, marker):
+    """Prompt an agent and confirm it landed (text visible in the pane). One retry."""
+    s = settings()
+    pre = ["herdr"] + (["--session", s["herdr_session"]] if s["herdr_session"] else [])
+    for attempt in range(2):
+        run(pre + ["agent", "wait", name, "--until", "idle", "--timeout", "120000"], check=False)
+        time.sleep(4)
+        run(pre + ["agent", "prompt", name, text], check=False)
+        for _ in range(15):
+            time.sleep(2)
+            out = run(pre + ["agent", "read", name, "--source", "recent-unwrapped", "--lines", "200"], check=False).stdout
+            if marker in out:
+                return True
+        log(f"prompt to {name} not visible after attempt {attempt + 1}")
+    raise RuntimeError(f"could not deliver prompt to agent {name}")
+
+
+def find_key(obj, key):
+    """First value for `key` anywhere in a nested JSON structure."""
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        for v in obj:
+            r = find_key(v, key)
+            if r is not None:
+                return r
+    return None
+
+
+def all_dicts(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from all_dicts(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from all_dicts(v)
+
+
+def agent_name(issue_id):
+    return re.sub(r"[^a-z0-9_-]", "-", issue_id.lower())[:32]
+
+
+def expand(p):
+    return Path(os.path.expanduser(p))
+
+
+# ---------------------------------------------------------------- linear
+def linear(query, variables=None):
+    req = urllib.request.Request(
+        "https://api.linear.app/graphql",
+        data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+        headers={"Authorization": env_from_hermes("LINEAR_API_KEY"), "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.load(r)
+    if d.get("errors"):
+        raise RuntimeError(f"Linear: {d['errors']}")
+    return d["data"]
+
+
+ISSUE_FIELDS = "identifier title description url team { key name } project { name } labels { nodes { name } } state { name type }"
+
+
+def assigned_issues():
+    q = ("{ viewer { assignedIssues(first: 100, filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }) "
+         "{ nodes { %s } } } }" % ISSUE_FIELDS)
+    return linear(q)["viewer"]["assignedIssues"]["nodes"]
+
+
+def get_issue(issue_id):
+    return linear("query($id: String!) { issue(id: $id) { %s } }" % ISSUE_FIELDS, {"id": issue_id})["issue"]
+
+
+def match_project(issue):
+    labels = {l["name"].lower() for l in issue["labels"]["nodes"]}
+    for p in projects():
+        m = p.get("match", {})
+        if not m:
+            continue
+        if "team" in m and m["team"].lower() != issue["team"]["key"].lower():
+            continue
+        if "project" in m and m["project"].lower() != ((issue.get("project") or {}).get("name") or "").lower():
+            continue
+        if "label" in m and m["label"].lower() not in labels:
+            continue
+        return p
+    return None
+
+
+# ---------------------------------------------------------------- dispatch
+def ensure_repo(p):
+    path = expand(p["path"])
+    if not (path / ".git").exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        log(f"cloning {p['repo']} -> {path}")
+        run(["gh", "repo", "clone", p["repo"], str(path)])
+    run(["git", "fetch", "--quiet", "origin"], cwd=path)
+    return path
+
+
+def ensure_workspace(p, repo_path):
+    label = p["name"]
+    for d in all_dicts(herdr("workspace", "list")):
+        if d.get("label") == label and d.get("workspace_id"):
+            return d["workspace_id"]
+    res = herdr("workspace", "create", "--cwd", str(repo_path), "--label", label, "--no-focus")
+    ws = find_key(res, "workspace_id")
+    if not ws:
+        raise RuntimeError(f"workspace create returned no id: {res}")
+    return ws
+
+
+def render_brief(issue, p, wt_path):
+    tpl = BRIEF_TPL.read_text()
+    vals = {
+        "id": issue["identifier"], "title": issue["title"], "url": issue["url"],
+        "description": issue.get("description") or "(no description)",
+        "repo": p["repo"], "base": p.get("base", "main"), "branch": issue["identifier"],
+        "worktree": str(wt_path),
+        "adr_dir": f"This project's ADR folder is configured as `{p['adr_dir']}` — use it." if p.get("adr_dir") else "",
+        "team": issue["team"]["key"], "user_name": settings()["user_name"], "project": (issue.get("project") or {}).get("name") or "",
+    }
+    for k, v in vals.items():
+        tpl = tpl.replace("{{" + k + "}}", v)
+    return tpl
+
+
+def dispatch(issue, p, st):
+    iid = issue["identifier"]
+    s = settings()
+    repo_path = ensure_repo(p)
+    ws = ensure_workspace(p, repo_path)
+    wt_root = expand(s["worktrees_dir"]) if s["worktrees_dir"] else repo_path.parent / f"{repo_path.name}.worktrees"
+    wt_path = wt_root / iid
+    base = p.get("base", "main")
+    res = herdr("worktree", "create", "--workspace", ws, "--branch", iid,
+                "--base", f"origin/{base}", "--path", str(wt_path), "--label", iid, "--no-focus")
+    pane = find_key(res, "pane_id")
+    if not pane:
+        raise RuntimeError(f"worktree create returned no pane: {res}")
+    name = agent_name(iid)
+    herdr("agent", "start", name, "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000",
+          "--", *s["agent_args"])
+    brief = STATE_DIR / "briefs" / f"{iid}.md"
+    brief.write_text(render_brief(issue, p, wt_path))
+    deliver(name, f"Read your task brief at {brief} and follow it exactly, starting with step A.", brief.name)
+    st["issues"][iid] = {"project": p["name"], "repo": p["repo"], "agent": name, "pane": pane,
+                         "worktree": str(wt_path), "status": "analyzing", "waiting": False,
+                         "pr": None, "seen_comments": [], "pending_comments": []}
+    notify(f"[{iid}] 🚀 Agent started: {issue['title']}\n{issue['url']}")
+    log(f"dispatched {iid} -> {p['name']} pane {pane}")
+
+
+# ---------------------------------------------------------------- PR review loop
+def pr_comments(repo, number):
+    """All human comments on a PR: review comments, conversation comments, review bodies."""
+    out = []
+    def api(path):
+        r = run(["gh", "api", "--paginate", path], check=False)
+        if r.returncode != 0:
+            return []
+        txt = r.stdout.strip().replace("][", ",")
+        return json.loads(txt) if txt else []
+    for c in api(f"repos/{repo}/pulls/{number}/comments"):
+        out.append({"id": f"rc{c['id']}", "body": c["body"], "where": f"{c.get('path')}:{c.get('line') or c.get('original_line')}",
+                    "user": c["user"]["login"], "url": c["html_url"]})
+    for c in api(f"repos/{repo}/issues/{number}/comments"):
+        out.append({"id": f"ic{c['id']}", "body": c["body"], "where": "conversation", "user": c["user"]["login"], "url": c["html_url"]})
+    for r in api(f"repos/{repo}/pulls/{number}/reviews"):
+        if (r.get("body") or "").strip():
+            out.append({"id": f"rv{r['id']}", "body": r["body"], "where": f"review ({r['state']})",
+                        "user": r["user"]["login"], "url": r["html_url"]})
+    return [c for c in out if not c["body"].lstrip().startswith(BOT_MARK)
+            and not c["user"].endswith("[bot]")]
+
+
+def agent_ready(name):
+    try:
+        state = find_key(herdr("agent", "get", name), "agent_status")
+    except RuntimeError:
+        return None  # agent gone
+    if state is None:
+        return None
+    return state in ("idle", "done")
+
+
+def sync_issue(iid, rec, st):
+    if rec["status"] in ("merged", "closed"):
+        return
+    if not rec.get("pr"):
+        r = run(["gh", "pr", "list", "--repo", rec["repo"], "--head", iid, "--state", "all",
+                 "--json", "number,url,state"], check=False)
+        prs = json.loads(r.stdout or "[]") if r.returncode == 0 else []
+        if not prs:
+            return
+        rec["pr"] = prs[0]
+        rec["status"] = "in_review"
+        # comments that already exist when the PR is first seen are not "new"
+        rec["seen_comments"] = [c["id"] for c in pr_comments(rec["repo"], prs[0]["number"])]
+        log(f"{iid}: PR #{prs[0]['number']} found")
+        return
+    r = run(["gh", "pr", "view", str(rec["pr"]["number"]), "--repo", rec["repo"], "--json", "state"], check=False)
+    state = json.loads(r.stdout)["state"] if r.returncode == 0 else "OPEN"
+    if state in ("MERGED", "CLOSED"):
+        rec["status"] = state.lower()
+        notify(f"[{iid}] PR {state.lower()}: {rec['pr']['url']}\nWorktree left in place: {rec['worktree']}")
+        log(f"{iid}: PR {state}")
+        return
+    if not settings()["poll_comments"]:
+        return
+    new = [c for c in pr_comments(rec["repo"], rec["pr"]["number"]) if c["id"] not in rec["seen_comments"]]
+    pending = rec["pending_comments"] + [c for c in new if c["id"] not in {p["id"] for p in rec["pending_comments"]}]
+    if not pending:
+        return
+    ready = agent_ready(rec["agent"])
+    if ready is None:
+        if not st["notified"].get(f"gone:{iid}"):
+            notify(f"[{iid}] ⚠️ {len(pending)} new PR comment(s) but the agent pane is gone. Restart with: issue-pilot resume {iid}")
+            st["notified"][f"gone:{iid}"] = True
+        rec["pending_comments"] = pending
+        return
+    if not ready:
+        rec["pending_comments"] = pending  # agent busy or waiting on a question; deliver next tick
+        return
+    text = "\n\n".join(f"- [{c['where']}] {c['user']}: {c['body']}\n  {c['url']}" for c in pending)
+    deliver(rec["agent"],
+          f"New review comments on your PR {rec['pr']['url']}. Go back to step C: address each one, "
+          f"commit, push, then do step D's notification again. Comments:\n\n{text}", "New review comments")
+    rec["seen_comments"] += [c["id"] for c in pending]
+    rec["pending_comments"] = []
+    rec["status"] = "addressing_review"
+    notify(f"[{iid}] 🔁 Sent {len(pending)} review comment(s) to the agent.")
+    log(f"{iid}: forwarded {len(pending)} comments")
+
+
+# ---------------------------------------------------------------- commands
+def cmd_tick(a):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE_DIR / "tick.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    st = load_state()
+    issues = assigned_issues()
+    if not st["baseline_done"]:
+        st["seen"] = [i["identifier"] for i in issues]
+        st["baseline_done"] = True
+        save_state(st)
+        log(f"baseline: ignoring {len(st['seen'])} already-assigned issue(s)")
+        return
+    if not herdr_running():
+        hour = time.strftime("%Y%m%d%H")
+        if st["notified"].get("herdr_down") != hour:
+            notify("⚠️ issue-pilot: herdr is not running, so new issues and PR comments are on hold. Start it with `herdr`.")
+            st["notified"]["herdr_down"] = hour
+            save_state(st)
+        return
+    for issue in issues:
+        iid = issue["identifier"]
+        if iid in st["seen"]:
+            continue
+        p = match_project(issue)
+        st["seen"].append(iid)
+        if not p:
+            notify(f"[{iid}] Assigned to you, but no issue-pilot project matches it (team {issue['team']['key']}, "
+                   f"project {(issue.get('project') or {}).get('name')}). Ignoring. Run `issue-pilot start {iid}` after adding a project.")
+            save_state(st)
+            continue
+        try:
+            dispatch(issue, p, st)
+        except Exception as e:
+            log(f"dispatch {iid} failed: {e}")
+            notify(f"[{iid}] ❌ Couldn't start the agent: {e}")
+        save_state(st)
+    for iid, rec in st["issues"].items():
+        try:
+            sync_issue(iid, rec, st)
+        except Exception as e:
+            log(f"sync {iid} failed: {e}")
+        save_state(st)
+
+
+def cmd_start(a):
+    """Dispatch one issue now (manual / testing / unmatched issues)."""
+    st = load_state()
+    issue = get_issue(a.issue)
+    p = next((x for x in projects() if x["name"] == a.project), None) if a.project else match_project(issue)
+    if not p:
+        sys.exit(f"No project matches {a.issue}; pass --project NAME")
+    if a.issue not in st["seen"]:
+        st["seen"].append(a.issue)
+    dispatch(issue, p, st)
+    save_state(st)
+
+
+def cmd_ask(a):
+    st = load_state()
+    rec = st["issues"].get(a.issue)
+    if rec:
+        rec["waiting"] = True
+        save_state(st)
+    notify(f"[{a.issue}] ❓ {a.text}\n\n(Reply starting with [{a.issue}])")
+
+
+def cmd_notify(a):
+    notify(f"[{a.issue}] {a.text}")
+
+
+def cmd_reply(a):
+    st = load_state()
+    iid = a.issue
+    if not iid:
+        waiting = [k for k, v in st["issues"].items() if v.get("waiting")]
+        if len(waiting) != 1:
+            sys.exit(f"Specify the issue; agents waiting for an answer: {waiting or 'none'}")
+        iid = waiting[0]
+    rec = st["issues"].get(iid)
+    if not rec:
+        sys.exit(f"Unknown issue {iid}. Known: {list(st['issues'])}")
+    who = settings()["user_name"]
+    deliver(rec["agent"], f"Answer from {who} (via Telegram): {a.text}", f"Answer from {who}")
+    rec["waiting"] = False
+    save_state(st)
+    print(f"Delivered to {iid} ({rec['agent']})")
+
+
+def cmd_resume(a):
+    """Restart a Hermes agent in an existing worktree (e.g. after herdr restarted)."""
+    st = load_state()
+    rec = st["issues"][a.issue]
+    s = settings()
+    p = next(x for x in projects() if x["name"] == rec["project"])
+    ws = ensure_workspace(p, expand(p["path"]))
+    res = herdr("worktree", "open", "--workspace", ws, "--path", rec["worktree"], "--no-focus")
+    pane = find_key(res, "pane_id")
+    herdr("agent", "start", rec["agent"], "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000", "--", *s["agent_args"])
+    brief = STATE_DIR / "briefs" / f"{a.issue}.md"
+    deliver(rec["agent"], f"You were restarted. Read your brief at {brief}, then inspect the worktree, "
+          f"git log and the PR (if any) to see where you left off, and continue from there.", "You were restarted")
+    rec["pane"] = pane
+    st["notified"].pop(f"gone:{a.issue}", None)
+    save_state(st)
+    print(f"Resumed {a.issue} in pane {pane}")
+
+
+def cmd_add(a):
+    if not any([a.team, a.linear_project, a.label]):
+        sys.exit("Give at least one of --team, --linear-project, --label")
+    name = a.name or a.repo.split("/")[-1]
+    if any(p["name"] == name for p in projects()):
+        sys.exit(f"Project {name} already exists in {PROJECTS}")
+    path = a.path or f"~/code/{a.repo.split('/')[-1]}"
+    match = ", ".join(f'{k} = "{v}"' for k, v in (("team", a.team), ("project", a.linear_project), ("label", a.label)) if v)
+    block = f'\n[[project]]\nname  = "{name}"\nrepo  = "{a.repo}"\npath  = "{path}"\nbase  = "{a.base}"\n'
+    if a.adr_dir:
+        block += f'adr_dir = "{a.adr_dir}"\n'
+    block += f"match = {{ {match} }}\n"
+    with open(PROJECTS, "a") as f:
+        f.write(block)
+    p = next(x for x in projects() if x["name"] == name)
+    ensure_repo(p)
+    print(f"Added project {name} ({a.repo}, base {a.base}, match {match}); repo at {path}")
+
+
+def cmd_status(a):
+    st = load_state()
+    print("Projects:")
+    for p in projects():
+        print(f"  {p['name']:<16} {p['repo']:<32} base={p.get('base','main'):<10} match={p.get('match')}")
+    print("\nIssues:")
+    for iid, r in st["issues"].items():
+        pr = r["pr"]["url"] if r.get("pr") else "-"
+        print(f"  {iid:<10} {r['status']:<18} waiting={'yes' if r.get('waiting') else 'no':<4} agent={r['agent']:<10} {pr}")
+    if not st["issues"]:
+        print("  (none yet)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="issue-pilot", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("tick", help="poll Linear + GitHub once (run by the systemd timer)").set_defaults(f=cmd_tick)
+    s = sub.add_parser("add", help="add a project")
+    s.add_argument("--repo", required=True, help="owner/name on GitHub")
+    s.add_argument("--base", default="main")
+    s.add_argument("--name"); s.add_argument("--path", help="local clone path (default ~/code/<repo>)")
+    s.add_argument("--team", help="Linear team key, e.g. CRU"); s.add_argument("--linear-project"); s.add_argument("--label")
+    s.add_argument("--adr-dir", help="override ADR folder (default: agent detects, else docs/adrs)")
+    s.set_defaults(f=cmd_add)
+    s = sub.add_parser("start", help="start an agent for an issue now"); s.add_argument("issue"); s.add_argument("--project"); s.set_defaults(f=cmd_start)
+    s = sub.add_parser("resume", help="restart the agent for an issue in its worktree"); s.add_argument("issue"); s.set_defaults(f=cmd_resume)
+    s = sub.add_parser("ask", help="(agent) ask the user a question on Telegram"); s.add_argument("issue"); s.add_argument("text"); s.set_defaults(f=cmd_ask)
+    s = sub.add_parser("notify", help="(agent) send a Telegram update"); s.add_argument("issue"); s.add_argument("text"); s.set_defaults(f=cmd_notify)
+    s = sub.add_parser("reply", help="deliver the user's answer to an agent"); s.add_argument("text"); s.add_argument("--issue"); s.set_defaults(f=cmd_reply)
+    sub.add_parser("status", help="show projects and issues").set_defaults(f=cmd_status)
+    a = ap.parse_args()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+# issue-pilot settings (~/.config/issue-pilot/settings.toml)
+
+# Where agents' messages go. Any `hermes send` target; for a Telegram DM use telegram:<your numeric user id>
+notify = "telegram:CHANGE_ME"
+# How agents refer to you in their brief and how your answers are labelled
+user_name = "your human"
+# herdr session to put workspaces in ("" = the default session you get by running `herdr`)
+herdr_session = ""
+# Agent to run in each worktree (any `herdr agent start --kind` value) and its arguments.
+# --yolo = Hermes runs without approval prompts.
+agent_kind = "hermes"
+agent_args = ["--yolo"]
+# Where worktrees go ("" = <repo>.worktrees/ next to the clone)
+worktrees_dir = ""
+# Forward new PR review comments to the agent
+poll_comments = true

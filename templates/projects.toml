@@ -1,0 +1,12 @@
+# issue-pilot projects (~/.config/issue-pilot/projects.toml)
+# Add with:  issue-pilot add --repo owner/name --base main --team ENG
+# First matching project wins. All given match keys must match:
+#   team = Linear team key, project = Linear project name, label = Linear label
+#
+# [[project]]
+# name  = "web"
+# repo  = "acme/web-app"
+# path  = "~/code/web-app"
+# base  = "main"
+# adr_dir = "docs/decisions"   # optional; otherwise the agent finds it, falling back to docs/adrs
+# match = { team = "ENG", label = "frontend" }

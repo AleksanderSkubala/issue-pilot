@@ -15,6 +15,9 @@ BRIEF_TPL = CONF_DIR / "agent-brief.md"
 STATE_DIR = HOME / ".local/state/issue-pilot"
 STATE = STATE_DIR / "state.json"
 LOG = STATE_DIR / "issue-pilot.log"
+WAITING = STATE_DIR / "waiting"   # <ID> exists = agent waiting for the user's answer
+MOVES = STATE_DIR / "moves"       # <ID>.json = agent asked to move the issue to another repo
+UPDATES = STATE_DIR / "updates"   # <ID>.log = agent progress notes (not sent to Telegram)
 BOT_MARK = "🤖"  # PR comments starting with this are the agent's own and are ignored
 
 
@@ -86,6 +89,11 @@ def herdr(*args):
         return json.loads(out) if out else {}
     except json.JSONDecodeError:
         return {"raw": out}
+
+
+def herdr_pre():
+    s = settings()
+    return ["herdr"] + (["--session", s["herdr_session"]] if s["herdr_session"] else [])
 
 
 def herdr_running():
@@ -209,22 +217,27 @@ def ensure_workspace(p, repo_path):
     return ws
 
 
-def render_brief(issue, p, wt_path):
+def render_brief(issue, p, wt_path, handoff=None):
     tpl = BRIEF_TPL.read_text()
+    known = "\n".join(f"- `{x['name']}`: {x['repo']}" + (" (this worktree)" if x["name"] == p["name"] else "")
+                      for x in projects())
     vals = {
         "id": issue["identifier"], "title": issue["title"], "url": issue["url"],
         "description": issue.get("description") or "(no description)",
         "repo": p["repo"], "base": p.get("base", "main"), "branch": issue["identifier"],
-        "worktree": str(wt_path),
+        "worktree": str(wt_path), "project_name": p["name"], "known_projects": known,
         "adr_dir": f"This project's ADR folder is configured as `{p['adr_dir']}` — use it." if p.get("adr_dir") else "",
         "team": issue["team"]["key"], "user_name": settings()["user_name"], "project": (issue.get("project") or {}).get("name") or "",
     }
     for k, v in vals.items():
         tpl = tpl.replace("{{" + k + "}}", v)
+    if handoff:
+        tpl += (f"\n\n## Handoff\nThis issue was moved here from another repo by a previous agent. Read its notes first "
+                f"and don't redo analysis or re-ask questions already answered there:\n`{handoff}`\n")
     return tpl
 
 
-def dispatch(issue, p, st):
+def dispatch(issue, p, st, handoff=None, moved_from=None):
     iid = issue["identifier"]
     s = settings()
     repo_path = ensure_repo(p)
@@ -241,13 +254,40 @@ def dispatch(issue, p, st):
     herdr("agent", "start", name, "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000",
           "--", *s["agent_args"])
     brief = STATE_DIR / "briefs" / f"{iid}.md"
-    brief.write_text(render_brief(issue, p, wt_path))
+    brief.write_text(render_brief(issue, p, wt_path, handoff))
     deliver(name, f"Read your task brief at {brief} and follow it exactly, starting with step A.", brief.name)
     st["issues"][iid] = {"project": p["name"], "repo": p["repo"], "agent": name, "pane": pane,
-                         "worktree": str(wt_path), "status": "analyzing", "waiting": False,
-                         "pr": None, "seen_comments": [], "pending_comments": []}
-    notify(f"[{iid}] 🚀 Agent started: {issue['title']}\n{issue['url']}")
+                         "worktree": str(wt_path), "status": "analyzing", "title": issue["title"],
+                         "pr": None, "seen_comments": [], "pending_comments": [],
+                         "moved_from": moved_from}
+    (WAITING / iid).unlink(missing_ok=True)
+    if moved_from:
+        notify(f"[{iid}] ↪️ Moved from {moved_from['repo']} to {p['repo']}")
+    else:
+        notify(f"[{iid}] 🚀 Started: {issue['title']}\nRepo: {p['repo']}")
     log(f"dispatched {iid} -> {p['name']} pane {pane}")
+
+
+def process_move(iid, rec, st):
+    """Carry out a move requested by the agent with `issue-pilot move`."""
+    req_file = MOVES / f"{iid}.json"
+    req = json.loads(req_file.read_text())
+    plist = projects()
+    target = next((x for x in plist if x["name"] == req.get("project") or x["repo"] == req.get("repo")), None)
+    if not target:  # unconfigured repo: add it as a target-only project (no match, never auto-selected)
+        repo = req["repo"]
+        r = run(["gh", "repo", "view", repo, "--json", "defaultBranchRef"], check=False)
+        base = json.loads(r.stdout)["defaultBranchRef"]["name"] if r.returncode == 0 else "main"
+        target = {"name": repo.split("/")[-1], "repo": repo, "path": f"~/code/{repo.split('/')[-1]}", "base": base, "match": {}}
+        write_projects(plist + [target])
+        log(f"{iid}: added target-only project {target['name']} ({repo})")
+    old = {"project": rec["project"], "repo": rec["repo"], "agent": rec["agent"], "worktree": rec["worktree"]}
+    # stop the old agent and free its name; its pane and worktree stay so nothing is lost
+    retired = (rec["agent"] + "-old")[:32]
+    run(herdr_pre() + ["agent", "send-keys", rec["agent"], "ctrl+c"], check=False)
+    run(herdr_pre() + ["agent", "rename", rec["agent"], retired], check=False)
+    dispatch(get_issue(iid), target, st, handoff=req.get("notes_file"), moved_from=old)
+    req_file.unlink()
 
 
 # ---------------------------------------------------------------- PR review loop
@@ -297,12 +337,13 @@ def sync_issue(iid, rec, st):
         # comments that already exist when the PR is first seen are not "new"
         rec["seen_comments"] = [c["id"] for c in pr_comments(rec["repo"], prs[0]["number"])]
         log(f"{iid}: PR #{prs[0]['number']} found")
+        notify(f"[{iid}] ✅ PR opened: {prs[0]['url']}")
         return
     r = run(["gh", "pr", "view", str(rec["pr"]["number"]), "--repo", rec["repo"], "--json", "state"], check=False)
     state = json.loads(r.stdout)["state"] if r.returncode == 0 else "OPEN"
     if state in ("MERGED", "CLOSED"):
         rec["status"] = state.lower()
-        notify(f"[{iid}] PR {state.lower()}: {rec['pr']['url']}\nWorktree left in place: {rec['worktree']}")
+        (WAITING / iid).unlink(missing_ok=True)
         log(f"{iid}: PR {state}")
         return
     if not settings()["poll_comments"]:
@@ -324,11 +365,10 @@ def sync_issue(iid, rec, st):
     text = "\n\n".join(f"- [{c['where']}] {c['user']}: {c['body']}\n  {c['url']}" for c in pending)
     deliver(rec["agent"],
           f"New review comments on your PR {rec['pr']['url']}. Go back to step C: address each one, "
-          f"commit, push, then do step D's notification again. Comments:\n\n{text}", "New review comments")
+          f"commit and push. Comments:\n\n{text}", "New review comments")
     rec["seen_comments"] += [c["id"] for c in pending]
     rec["pending_comments"] = []
     rec["status"] = "addressing_review"
-    notify(f"[{iid}] 🔁 Sent {len(pending)} review comment(s) to the agent.")
     log(f"{iid}: forwarded {len(pending)} comments")
 
 
@@ -348,10 +388,16 @@ def cmd_tick(a):
         save_state(st)
         log(f"baseline: ignoring {len(st['seen'])} already-assigned issue(s)")
         return
+    hour = time.strftime("%Y%m%d%H")
+    if run(["systemctl", "--user", "is-active", "--quiet", "hermes-gateway"], check=False).returncode != 0:
+        if st["notified"].get("gateway_down") != hour:
+            notify("⚠️ System: the Hermes gateway is not running, so your Telegram replies won't reach the agents. "
+                   "Fix: hermes gateway start")
+            st["notified"]["gateway_down"] = hour
+            save_state(st)
     if not herdr_running():
-        hour = time.strftime("%Y%m%d%H")
         if st["notified"].get("herdr_down") != hour:
-            notify("⚠️ issue-pilot: herdr is not running, so new issues and PR comments are on hold. Start it with `herdr`.")
+            notify("⚠️ System: herdr is not running, so new issues and PR comments are on hold. Start it with: herdr")
             st["notified"]["herdr_down"] = hour
             save_state(st)
         return
@@ -362,17 +408,27 @@ def cmd_tick(a):
         p = match_project(issue)
         st["seen"].append(iid)
         if not p:
-            notify(f"[{iid}] Assigned to you, but no issue-pilot project matches it (team {issue['team']['key']}, "
-                   f"project {(issue.get('project') or {}).get('name')}). Ignoring it.\nSee why: issue-pilot check {iid}\nFix: issue-pilot edit <project> --team ... then issue-pilot start {iid}")
+            notify(f"[{iid}] ⚠️ System: no project matches this issue (team {issue['team']['key']}, "
+                   f"project {(issue.get('project') or {}).get('name')}), so it was skipped.\n"
+                   f"See why: issue-pilot check {iid}\nFix the project, then: issue-pilot start {iid}")
             save_state(st)
             continue
         try:
             dispatch(issue, p, st)
         except Exception as e:
             log(f"dispatch {iid} failed: {e}")
-            notify(f"[{iid}] ❌ Couldn't start the agent: {e}")
+            notify(f"[{iid}] ❌ System: couldn't start the agent: {e}")
         save_state(st)
-    for iid, rec in st["issues"].items():
+    for iid, rec in list(st["issues"].items()):
+        if (MOVES / f"{iid}.json").exists():
+            try:
+                process_move(iid, rec, st)
+            except Exception as e:
+                log(f"move {iid} failed: {e}")
+                notify(f"[{iid}] ❌ System: couldn't move the issue to another repo: {e}")
+                (MOVES / f"{iid}.json").unlink(missing_ok=True)
+            save_state(st)
+            continue
         try:
             sync_issue(iid, rec, st)
         except Exception as e:
@@ -383,6 +439,10 @@ def cmd_tick(a):
 def cmd_start(a):
     """Dispatch one issue now (manual / testing / unmatched issues)."""
     st = load_state()
+    rec = st["issues"].get(a.issue)
+    if rec and rec["status"] not in ("merged", "closed") and not a.force:
+        sys.exit(f"{a.issue} already has an agent ({rec['agent']} in {rec['repo']}). To change repo use "
+                 f"`issue-pilot move {a.issue} --project NAME`; to start over anyway use --force.")
     issue = get_issue(a.issue)
     p = next((x for x in projects() if x["name"] == a.project), None) if a.project else match_project(issue)
     if not p:
@@ -393,24 +453,90 @@ def cmd_start(a):
     save_state(st)
 
 
+def parse_decision(raw, n):
+    parts = [x.strip() for x in raw.split("::") if x.strip()]
+    question, rest = parts[0], parts[1:]
+    rec = [x for x in rest if x.lower().startswith("recommend")]
+    opts = [x for x in rest if not x.lower().startswith("recommend")]
+    if len(opts) < 2:
+        raise ValueError(f"decision {n} needs at least 2 options")
+    for o in opts:
+        if "—" not in o and " - " not in o:
+            raise ValueError(f"decision {n}, option '{o[:40]}…' has no implication (use 'A) option — implication')")
+    lines = [f"{n}. {question}"] + [f"   {o}" for o in opts] + [f"   👉 {r}" for r in rec]
+    return "\n".join(lines)
+
+
+ASK_FORMAT = """issue-pilot ask ID --context "fact" [--context ...] --decision "Question? :: A) option — implication :: B) option — implication :: Recommend A: why" [--decision ...]
+  - 1–5 --context bullets: only what's needed to decide, one short line each
+  - 1–4 --decision items: each needs >= 2 options, every option with '—' and its implication; a Recommend part is strongly encouraged"""
+
+
 def cmd_ask(a):
-    st = load_state()
-    rec = st["issues"].get(a.issue)
-    if rec:
-        rec["waiting"] = True
-        save_state(st)
-    notify(f"[{a.issue}] ❓ {a.text}\n\n(Reply starting with [{a.issue}])")
+    if a.text or not a.context or not a.decision:
+        sys.exit("Rejected: questions must be structured.\n" + ASK_FORMAT)
+    if len(a.context) > 5 or len(a.decision) > 4:
+        sys.exit("Rejected: too long (max 5 context bullets, 4 decisions). Decide the minor points yourself.\n" + ASK_FORMAT)
+    try:
+        decisions = [parse_decision(d, i + 1) for i, d in enumerate(a.decision)]
+    except ValueError as e:
+        sys.exit(f"Rejected: {e}\n" + ASK_FORMAT)
+    WAITING.mkdir(parents=True, exist_ok=True)
+    (WAITING / a.issue).touch()
+    ctx = "\n".join(f"• {c.strip()}" for c in a.context)
+    example = ", ".join(f"{i + 1}A" for i in range(len(decisions)))
+    notify(f"[{a.issue}] ❓ DECISION NEEDED\n\nContext:\n{ctx}\n\nDecisions:\n" + "\n\n".join(decisions)
+           + f"\n\nReply: [{a.issue}] {example} (or any text)")
+    print("Sent. End your turn now and wait for the answer.")
 
 
 def cmd_notify(a):
-    notify(f"[{a.issue}] {a.text}")
+    """Progress notes: logged for `issue-pilot peek`, NOT sent to Telegram."""
+    UPDATES.mkdir(parents=True, exist_ok=True)
+    with open(UPDATES / f"{a.issue}.log", "a") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M')} {a.text}\n")
+    print("Logged (not sent to Telegram; the user can ask the bot for status).")
+
+
+def cmd_move(a):
+    """(agent) Request moving this issue to another repo; the next poll starts a new agent there."""
+    if not a.project and not a.repo:
+        sys.exit("Give --project NAME (a configured project) or --repo owner/name")
+    if a.project and not any(x["name"] == a.project for x in projects()):
+        sys.exit(f"Unknown project {a.project}. Configured: {[x['name'] for x in projects()]}")
+    if a.repo and run(["gh", "repo", "view", a.repo, "--json", "name"], check=False).returncode != 0:
+        sys.exit(f"Can't access repo {a.repo} with gh")
+    MOVES.mkdir(parents=True, exist_ok=True)
+    notes = None
+    if a.notes:
+        notes = STATE_DIR / "briefs" / f"{a.issue}-handoff.md"
+        notes.write_text(Path(a.notes).read_text() if Path(a.notes).exists() else a.notes)
+    (MOVES / f"{a.issue}.json").write_text(json.dumps({"project": a.project, "repo": a.repo,
+                                                       "notes_file": str(notes) if notes else None}))
+    print("Move requested; a new agent will continue in the target repo within ~2 minutes. "
+          "Stop working on this issue now: end your turn and do nothing else.")
+
+
+def cmd_peek(a):
+    """What is the agent doing? Progress notes + the tail of its terminal (for the Telegram bot)."""
+    st = load_state()
+    rec = st["issues"].get(a.issue)
+    if not rec:
+        sys.exit(f"Unknown issue {a.issue}. Known: {list(st['issues'])}")
+    print(f"{a.issue}: {rec.get('title', '')}\nrepo {rec['repo']} | status {rec['status']} | "
+          f"waiting for you: {'yes' if (WAITING / a.issue).exists() else 'no'} | PR {rec['pr']['url'] if rec.get('pr') else '-'}")
+    upd = UPDATES / f"{a.issue}.log"
+    if upd.exists():
+        print("\nProgress notes:\n" + "".join(upd.read_text().splitlines(True)[-10:]))
+    out = run(herdr_pre() + ["agent", "read", rec["agent"], "--source", "recent-unwrapped", "--lines", str(a.lines)], check=False)
+    print("\nAgent terminal (tail):\n" + (out.stdout.strip() or "(agent not running)"))
 
 
 def cmd_reply(a):
     st = load_state()
     iid = a.issue
     if not iid:
-        waiting = [k for k, v in st["issues"].items() if v.get("waiting")]
+        waiting = [k for k in st["issues"] if (WAITING / k).exists()]
         if len(waiting) != 1:
             sys.exit(f"Specify the issue; agents waiting for an answer: {waiting or 'none'}")
         iid = waiting[0]
@@ -419,8 +545,7 @@ def cmd_reply(a):
         sys.exit(f"Unknown issue {iid}. Known: {list(st['issues'])}")
     who = settings()["user_name"]
     deliver(rec["agent"], f"Answer from {who} (via Telegram): {a.text}", f"Answer from {who}")
-    rec["waiting"] = False
-    save_state(st)
+    (WAITING / iid).unlink(missing_ok=True)
     print(f"Delivered to {iid} ({rec['agent']})")
 
 
@@ -595,7 +720,7 @@ def cmd_status(a):
     print("\nIssues:")
     for iid, r in st["issues"].items():
         pr = r["pr"]["url"] if r.get("pr") else "-"
-        print(f"  {iid:<10} {r['status']:<18} waiting={'yes' if r.get('waiting') else 'no':<4} agent={r['agent']:<10} {pr}")
+        print(f"  {iid:<10} {r['status']:<18} waiting={'yes' if (WAITING / iid).exists() else 'no':<4} agent={r['agent']:<10} {pr}")
     if not st["issues"]:
         print("  (none yet)")
 
@@ -626,10 +751,19 @@ def main():
     s = sub.add_parser("remove", help="remove a project (leaves clone and worktrees)"); s.add_argument("name"); s.set_defaults(f=cmd_remove)
     s = sub.add_parser("projects", help="list projects"); s.add_argument("--validate", action="store_true", help="check match values against Linear"); s.set_defaults(f=cmd_projects)
     s = sub.add_parser("check", help="explain which project an issue matches"); s.add_argument("issue"); s.set_defaults(f=cmd_check)
-    s = sub.add_parser("start", help="start an agent for an issue now"); s.add_argument("issue"); s.add_argument("--project"); s.set_defaults(f=cmd_start)
+    s = sub.add_parser("start", help="start an agent for an issue now"); s.add_argument("issue"); s.add_argument("--project")
+    s.add_argument("--force", action="store_true", help="start even if the issue already has an agent"); s.set_defaults(f=cmd_start)
+    s = sub.add_parser("move", help="(agent) move this issue to another repo")
+    s.add_argument("issue"); s.add_argument("--project", help="configured project name"); s.add_argument("--repo", help="owner/name")
+    s.add_argument("--notes", help="handoff notes (text or a file path) for the next agent"); s.set_defaults(f=cmd_move)
+    s = sub.add_parser("peek", help="show what an issue's agent is doing"); s.add_argument("issue")
+    s.add_argument("--lines", type=int, default=40); s.set_defaults(f=cmd_peek)
     s = sub.add_parser("resume", help="restart the agent for an issue in its worktree"); s.add_argument("issue"); s.set_defaults(f=cmd_resume)
-    s = sub.add_parser("ask", help="(agent) ask the user a question on Telegram"); s.add_argument("issue"); s.add_argument("text"); s.set_defaults(f=cmd_ask)
-    s = sub.add_parser("notify", help="(agent) send a Telegram update"); s.add_argument("issue"); s.add_argument("text"); s.set_defaults(f=cmd_notify)
+    s = sub.add_parser("ask", help="(agent) ask the user for decisions on Telegram (structured)", epilog=ASK_FORMAT)
+    s.add_argument("issue"); s.add_argument("text", nargs="?", help=argparse.SUPPRESS)
+    s.add_argument("--context", action="append", default=[]); s.add_argument("--decision", action="append", default=[])
+    s.set_defaults(f=cmd_ask)
+    s = sub.add_parser("notify", help="(agent) log a progress note (not sent to Telegram)"); s.add_argument("issue"); s.add_argument("text"); s.set_defaults(f=cmd_notify)
     s = sub.add_parser("reply", help="deliver the user's answer to an agent"); s.add_argument("text"); s.add_argument("--issue"); s.set_defaults(f=cmd_reply)
     sub.add_parser("status", help="show projects and issues").set_defaults(f=cmd_status)
     a = ap.parse_args()

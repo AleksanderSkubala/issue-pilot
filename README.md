@@ -7,10 +7,11 @@ Linear issue assigned to you
    │  (polled every 2 min)
    ▼
 herdr worktree named after the issue (e.g. ENG-123) ──► Hermes agent (--yolo) inside it
-   A. analyze ── questions? ──► Telegram "[ENG-123] ❓ …" ──► you reply "[ENG-123] …" ──► back to the agent
+   A. analyze ── wrong repo? ──► `issue-pilot move` ──► fresh agent in the right repo, with handoff notes
+              ── decision needed? ──► Telegram "❓ DECISION NEEDED" ──► you reply "[ENG-123] 1A, 2B" ──► back to the agent
    B. write ADR (existing ADR folder, else docs/adrs)
    C. implement + test, signed commits
-   D. push, open PR ──► Telegram "[ENG-123] PR ready: …"
+   D. push, open PR ──► Telegram "✅ PR opened"
    E. you comment on the PR ──► comments forwarded to the agent ──► back to C
 ```
 
@@ -40,11 +41,11 @@ cd ~/code/issue-pilot
 ./install.sh --chat-id <your Telegram user id> --name "<your first name>"
 ```
 
-`install.sh` is idempotent and never overwrites your config. It:
+`install.sh` is idempotent and never overwrites your config (except `agent-brief.md` with `--refresh-brief`, which keeps a backup). Re-run it after `git pull`. It:
 
 1. links `~/.local/bin/issue-pilot` to the repo, so `git pull` upgrades it
 2. creates `~/.config/issue-pilot/{settings.toml,projects.toml,agent-brief.md}` from `templates/`
-3. appends the Telegram routing instructions to `~/.hermes/SOUL.md` and allowlists `issue-pilot reply` / `issue-pilot status` in Hermes
+3. writes the bot's instructions into a marked section of `~/.hermes/SOUL.md` (replaced on re-run) and allowlists `issue-pilot reply` / `status` / `peek` in Hermes
 4. installs herdr's Hermes integration and enables the `issue-pilot.timer` systemd user timer (every 2 minutes)
 
 Your Telegram user ID: message [@userinfobot](https://t.me/userinfobot).
@@ -71,13 +72,43 @@ Edits apply on the next poll, with no restart needed. An issue that was already 
 
 Issues that were already assigned to you when issue-pilot first ran are ignored. Assigned issues that match no project get a one-time Telegram note telling you how to check and fix the match.
 
+## What you get on Telegram
+
+The bot stays quiet unless you need to act or something changed state:
+
+- **❓ DECISION NEEDED**: the only kind of message an agent can send. The format is enforced: a short **Context** list (1–5 bullets) and numbered **Decisions** (1–4), each with lettered options, the *implication* of each option, and usually a recommendation:
+  ```
+  [ENG-123] ❓ DECISION NEEDED
+
+  Context:
+  • Ticket asks for a new 'source_campaign' field
+  • The model is built in the data repo; this repo only reads it
+
+  Decisions:
+  1. Where should the change live?
+     A) data repo — single source of truth, needs a dbt PR + deploy
+     B) this repo — faster, but duplicates logic
+     👉 Recommend A: keeps one definition
+
+  Reply: [ENG-123] 1A (or any text)
+  ```
+  Answer with the tag and your choices, e.g. `[ENG-123] 1A` or free text.
+- **System notices**: 🚀 started, ↪️ moved to another repo, ✅ PR opened, ⚠️ herdr or the Hermes gateway is down, ❌ an agent couldn't start or move, or an issue matched no project.
+
+Progress is never pushed to you. Ask the bot ("status", "what's ENG-123 doing?") and it summarizes from `issue-pilot status` / `issue-pilot peek`.
+
+## Issues that belong to another repo
+
+Each agent's brief lists all configured repos. If the ticket belongs elsewhere (common with microservices), the agent writes handoff notes and runs `issue-pilot move ENG-123 --project <name>` (or `--repo owner/name` for an unconfigured repo, which is added as a target-only project that never auto-matches). On the next poll the old agent is stopped, its pane and worktree are kept, and a new agent starts in the target repo with the notes. If the right repo is ambiguous, the agent asks instead.
+
 ## Using it
 
 | You want to… | Do |
 |---|---|
-| Answer an agent's question | Reply to the bot on Telegram starting with the tag: `[ENG-123] use the existing endpoint` |
+| Answer an agent's question | Reply to the bot on Telegram starting with the tag: `[ENG-123] 1A, 2B` |
 | Request changes | Comment on the PR (inline or conversation). Comments are forwarded within ~2 min. |
-| See what's going on | `issue-pilot status`, or ask the bot "what are the agents doing?", or look at herdr |
+| See what's going on | Ask the bot "what's ENG-123 doing?", or `issue-pilot status` / `issue-pilot peek ENG-123`, or look at herdr |
+| Move an issue to another repo | `issue-pilot move ENG-123 --project api` (agents do this themselves) |
 | Start an issue manually | `issue-pilot start ENG-123 [--project web]` |
 | Restart a dead agent | `issue-pilot resume ENG-123` (reopens its worktree, the agent picks up where it left off) |
 | See why an issue was ignored | `issue-pilot check ENG-123` |
@@ -89,7 +120,7 @@ herdr must be running for new issues and review comments to be processed. If it 
 ## Configuration
 
 - `~/.config/issue-pilot/settings.toml`: notification target, your name, herdr session, agent kind and arguments (default `hermes --yolo`), worktree location.
-- `~/.config/issue-pilot/agent-brief.md`: the agent's instructions, i.e. the A–E workflow and the hard rules. Edit freely. Placeholders: `{{id}} {{title}} {{url}} {{description}} {{repo}} {{base}} {{branch}} {{worktree}} {{adr_dir}} {{team}} {{project}} {{user_name}}`.
+- `~/.config/issue-pilot/agent-brief.md`: the agent's instructions, i.e. the A–E workflow and the hard rules. Edit freely. Placeholders: `{{id}} {{title}} {{url}} {{description}} {{repo}} {{base}} {{branch}} {{worktree}} {{project_name}} {{known_projects}} {{adr_dir}} {{team}} {{project}} {{user_name}}`. After upgrading, `./install.sh --refresh-brief` picks up the new default brief.
 - **Per repo:** commit a `.issue-pilot.md` (or `AGENTS.md`) with repo-specific instructions such as test commands or conventions. The agent reads it during analysis.
 
 Agents mark their own PR comments with a leading 🤖 so they aren't re-forwarded as review feedback.

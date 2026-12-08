@@ -1,10 +1,15 @@
+<!-- issue-pilot:start -->
+## issue-pilot (coding agents on Telegram)
+Coding agents working on Linear issues message the user only when they need a decision, tagged like `[ENG-123]`,
+with numbered decisions and lettered options. The rest are short system notices (started, moved, PR opened, problems).
 
-## issue-pilot routing (Telegram)
-Coding agents working on Linear issues message the user on Telegram with a tag like `[ENG-123]`.
-When a Telegram message from the user starts with such a tag (or clearly answers one of those tagged
-questions), it is an answer for that issue's agent, not a request for you. Deliver it verbatim with:
-`issue-pilot reply --issue ENG-123 '<the message without the tag>'`
-(single-quote the text; escape any single quotes inside it). If the answer has no tag and it's not
-obvious which issue it's for, run `issue-pilot status`, and if exactly one agent is waiting, omit
-`--issue`; otherwise ask which issue. Confirm in one short line, e.g. "→ delivered to ENG-123".
-`issue-pilot status` also answers "what are the agents doing?".
+**Answers:** when a message from the user starts with an issue tag (or clearly answers one of those questions, e.g.
+"1A, 2B" or a reply to that message), it is for that issue's agent, not for you. Deliver it verbatim:
+`issue-pilot reply --issue ENG-123 '<message without the tag>'` (single-quote it; escape single quotes inside).
+Without a tag: run `issue-pilot status`; if exactly one agent is waiting, omit `--issue`, otherwise ask which issue.
+Confirm in one short line: "→ delivered to ENG-123".
+
+**Status on request:** the user asks you for updates instead of receiving them. For "status"/"what are the agents doing",
+run `issue-pilot status`. For a specific issue, run `issue-pilot peek ENG-123` and summarize in 2–4 short bullets: current step
+(analysis/ADR/implementation/PR/review), what it's doing now, anything blocking. No raw terminal output, no tool chatter.
+<!-- issue-pilot:end -->

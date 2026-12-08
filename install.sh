@@ -1,16 +1,17 @@
 #!/bin/sh
 # issue-pilot installer. Idempotent: safe to re-run after `git pull`.
-# Usage: ./install.sh [--chat-id <telegram user id>] [--name <your name>]
+# Usage: ./install.sh [--chat-id <telegram user id>] [--name <your name>] [--refresh-brief]
 set -eu
 REPO="$(cd "$(dirname "$0")" && pwd)"
 CONF="$HOME/.config/issue-pilot"
 STATE="$HOME/.local/state/issue-pilot"
 HERMES="${HERMES_HOME:-$HOME/.hermes}"
-CHAT_ID=""; NAME=""
+CHAT_ID=""; NAME=""; REFRESH=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --chat-id) CHAT_ID="$2"; shift 2 ;;
     --name) NAME="$2"; shift 2 ;;
+    --refresh-brief) REFRESH=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -28,7 +29,11 @@ ln -sf "$REPO/bin/issue-pilot" "$HOME/.local/bin/issue-pilot"
 chmod +x "$REPO/bin/issue-pilot"
 say "linked ~/.local/bin/issue-pilot -> $REPO/bin/issue-pilot"
 
-# 2. Config (never overwrites your edits)
+# 2. Config (never overwrites your edits, except agent-brief.md with --refresh-brief, which keeps a backup)
+if [ "$REFRESH" = 1 ] && [ -e "$CONF/agent-brief.md" ]; then
+  cp "$CONF/agent-brief.md" "$CONF/agent-brief.md.bak-$(date +%Y%m%d%H%M%S)"; rm "$CONF/agent-brief.md"
+  say "refreshing agent-brief.md (backup kept)"
+fi
 for f in settings.toml projects.toml agent-brief.md; do
   if [ ! -e "$CONF/$f" ]; then cp "$REPO/templates/$f" "$CONF/$f"; say "created $CONF/$f"; fi
 done
@@ -38,15 +43,25 @@ grep -q 'CHANGE_ME' "$CONF/settings.toml" && warn "set notify in $CONF/settings.
 
 # 3. Hermes: routing instructions for the Telegram bot + allowlist + herdr integration
 if [ -d "$HERMES" ]; then
-  if ! grep -q 'issue-pilot routing' "$HERMES/SOUL.md" 2>/dev/null; then
-    cat "$REPO/templates/hermes-soul.md" >> "$HERMES/SOUL.md"; say "added routing instructions to $HERMES/SOUL.md"
+  # routing instructions: replace the marked section (or an old unmarked one at the end), else append
+  SOUL="$HERMES/SOUL.md"; touch "$SOUL"
+  if grep -q 'issue-pilot:start' "$SOUL"; then
+    sed -i '/<!-- issue-pilot:start -->/,/<!-- issue-pilot:end -->/d' "$SOUL"
+  elif grep -q '^## issue-pilot routing' "$SOUL"; then
+    sed -i '/^## issue-pilot routing/,$d' "$SOUL"
   fi
-  if ! grep -q '^command_allowlist:' "$HERMES/config.yaml" 2>/dev/null; then
-    printf '\n# issue-pilot: let the Telegram bot route answers without an approval prompt\ncommand_allowlist:\n  - "issue-pilot reply *"\n  - "issue-pilot status"\n' >> "$HERMES/config.yaml"
-    say "added issue-pilot to Hermes command_allowlist"
-  elif ! grep -q 'issue-pilot reply' "$HERMES/config.yaml"; then
-    warn "Hermes already has a command_allowlist; add \"issue-pilot reply *\" and \"issue-pilot status\" to it"
+  [ -n "$(tail -n1 "$SOUL")" ] && printf '\n' >> "$SOUL"; cat "$REPO/templates/hermes-soul.md" >> "$SOUL"
+  say "updated issue-pilot instructions in $SOUL"
+  # allowlist: commands the Telegram bot may run without an approval prompt
+  CFG="$HERMES/config.yaml"
+  if ! grep -q '^command_allowlist:' "$CFG" 2>/dev/null; then
+    printf '\ncommand_allowlist:\n' >> "$CFG"
   fi
+  for entry in "issue-pilot reply *" "issue-pilot status" "issue-pilot peek *"; do
+    if ! grep -qF "\"$entry\"" "$CFG"; then
+      sed -i "/^command_allowlist:/a\\  - \"$entry\"" "$CFG"; say "allowlisted in Hermes: $entry"
+    fi
+  done
   command -v herdr >/dev/null 2>&1 && herdr integration install hermes >/dev/null 2>&1 && say "herdr hermes integration installed"
 else
   warn "no Hermes home at $HERMES — install Hermes and set up its Telegram gateway first"

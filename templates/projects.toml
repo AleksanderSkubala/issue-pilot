@@ -1,7 +1,7 @@
 # issue-pilot projects (~/.config/issue-pilot/projects.toml)
 # Add with:  issue-pilot add --repo owner/name --base main --team ENG
 # First matching project wins. All given match keys must match:
-#   team = Linear team key, project = Linear project name, label = Linear label
+#   team = Linear team key or name, project = Linear project name, label = Linear label
 #
 # [[project]]
 # name  = "web"

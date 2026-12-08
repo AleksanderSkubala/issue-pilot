@@ -176,7 +176,7 @@ def match_project(issue):
         m = p.get("match", {})
         if not m:
             continue
-        if "team" in m and m["team"].lower() != issue["team"]["key"].lower():
+        if "team" in m and m["team"].lower() not in (issue["team"]["key"].lower(), issue["team"]["name"].lower()):
             continue
         if "project" in m and m["project"].lower() != ((issue.get("project") or {}).get("name") or "").lower():
             continue
@@ -363,7 +363,7 @@ def cmd_tick(a):
         st["seen"].append(iid)
         if not p:
             notify(f"[{iid}] Assigned to you, but no issue-pilot project matches it (team {issue['team']['key']}, "
-                   f"project {(issue.get('project') or {}).get('name')}). Ignoring. Run `issue-pilot start {iid}` after adding a project.")
+                   f"project {(issue.get('project') or {}).get('name')}). Ignoring it.\nSee why: issue-pilot check {iid}\nFix: issue-pilot edit <project> --team ... then issue-pilot start {iid}")
             save_state(st)
             continue
         try:
@@ -443,23 +443,148 @@ def cmd_resume(a):
     print(f"Resumed {a.issue} in pane {pane}")
 
 
+PROJECTS_HEADER = """# issue-pilot projects. Manage with: issue-pilot add | edit | remove | projects | check
+# First matching project wins. All given match keys must match:
+#   team = Linear team key or name, project = Linear project name, label = Linear label
+"""
+KEY_ORDER = ["name", "repo", "path", "base", "adr_dir", "match"]
+
+
+def write_projects(plist):
+    def val(v):
+        if isinstance(v, dict):
+            return "{ " + ", ".join(f"{k} = {json.dumps(x, ensure_ascii=False)}" for k, x in v.items()) + " }"
+        return json.dumps(v, ensure_ascii=False)
+    out = [PROJECTS_HEADER]
+    for p in plist:
+        out.append("[[project]]")
+        for k in KEY_ORDER + [k for k in p if k not in KEY_ORDER]:
+            if k in p and p[k] not in (None, "", {}):
+                out.append(f"{k:<5} = {val(p[k])}")
+        out.append("")
+    tmp = PROJECTS.with_suffix(".tmp")
+    tmp.write_text("\n".join(out))
+    tmp.replace(PROJECTS)
+
+
+def validate_match(m):
+    """Check match values exist in Linear. Returns a list of problems (empty = OK)."""
+    d = linear("{ teams(first: 250) { nodes { key name } } projects(first: 250) { nodes { name } } "
+               "issueLabels(first: 250) { nodes { name } } }")
+    problems = []
+    if "team" in m:
+        teams = d["teams"]["nodes"]
+        if m["team"].lower() not in {t["key"].lower() for t in teams} | {t["name"].lower() for t in teams}:
+            problems.append(f"team '{m['team']}' not found. Teams: " + ", ".join(f"{t['key']} ({t['name']})" for t in teams))
+    if "project" in m:
+        names = sorted({x["name"] for x in d["projects"]["nodes"]})
+        if m["project"].lower() not in {n.lower() for n in names}:
+            problems.append(f"Linear project '{m['project']}' not found. Projects: " + ", ".join(names))
+    if "label" in m:
+        names = sorted({x["name"] for x in d["issueLabels"]["nodes"]})
+        if m["label"].lower() not in {n.lower() for n in names}:
+            problems.append(f"label '{m['label']}' not found. Labels: " + ", ".join(names))
+    return problems
+
+
+def check_or_exit(match, force):
+    if not match:
+        sys.exit("A project needs at least one of --team, --linear-project, --label")
+    problems = validate_match(match)
+    if problems and not force:
+        sys.exit("Not saved:\n  - " + "\n  - ".join(problems) + "\n(use --force to save anyway)")
+    for pr in problems:
+        print(f"warning: {pr}")
+
+
+def get_project(plist, name):
+    p = next((x for x in plist if x["name"] == name), None)
+    if not p:
+        sys.exit(f"No project named '{name}'. Projects: {[x['name'] for x in plist] or 'none'}")
+    return p
+
+
 def cmd_add(a):
-    if not any([a.team, a.linear_project, a.label]):
-        sys.exit("Give at least one of --team, --linear-project, --label")
+    plist = projects()
     name = a.name or a.repo.split("/")[-1]
-    if any(p["name"] == name for p in projects()):
-        sys.exit(f"Project {name} already exists in {PROJECTS}")
-    path = a.path or f"~/code/{a.repo.split('/')[-1]}"
-    match = ", ".join(f'{k} = "{v}"' for k, v in (("team", a.team), ("project", a.linear_project), ("label", a.label)) if v)
-    block = f'\n[[project]]\nname  = "{name}"\nrepo  = "{a.repo}"\npath  = "{path}"\nbase  = "{a.base}"\n'
-    if a.adr_dir:
-        block += f'adr_dir = "{a.adr_dir}"\n'
-    block += f"match = {{ {match} }}\n"
-    with open(PROJECTS, "a") as f:
-        f.write(block)
-    p = next(x for x in projects() if x["name"] == name)
+    if any(p["name"] == name for p in plist):
+        sys.exit(f"Project {name} already exists. Change it with: issue-pilot edit {name} ...")
+    match = {k: v for k, v in (("team", a.team), ("project", a.linear_project), ("label", a.label)) if v}
+    check_or_exit(match, a.force)
+    p = {"name": name, "repo": a.repo, "path": a.path or f"~/code/{a.repo.split('/')[-1]}", "base": a.base,
+         "adr_dir": a.adr_dir, "match": match}
+    write_projects(plist + [p])
     ensure_repo(p)
-    print(f"Added project {name} ({a.repo}, base {a.base}, match {match}); repo at {path}")
+    print(f"Added project {name}: {a.repo} (base {a.base}), match {match}, repo at {p['path']}")
+
+
+def cmd_edit(a):
+    plist = projects()
+    p = get_project(plist, a.name)
+    for field, v in (("repo", a.repo), ("base", a.base), ("path", a.path), ("adr_dir", a.adr_dir)):
+        if v is not None:
+            p[field] = v
+    if a.rename:
+        if any(x["name"] == a.rename for x in plist):
+            sys.exit(f"Project {a.rename} already exists")
+        p["name"] = a.rename
+    m = dict(p.get("match", {}))
+    for key, v, clear in (("team", a.team, a.no_team), ("project", a.linear_project, a.no_linear_project),
+                          ("label", a.label, a.no_label)):
+        if clear:
+            m.pop(key, None)
+        elif v is not None:
+            m[key] = v
+    if m != p.get("match", {}):
+        check_or_exit(m, a.force)
+    p["match"] = m
+    write_projects(plist)
+    print(f"Updated {p['name']}: {p['repo']} (base {p.get('base', 'main')}), match {m}")
+    if a.rename:
+        print("Note: issues already started keep their old project name; `issue-pilot resume` may need the old name.")
+
+
+def cmd_remove(a):
+    plist = projects()
+    get_project(plist, a.name)
+    write_projects([x for x in plist if x["name"] != a.name])
+    print(f"Removed {a.name} from {PROJECTS}. The clone and any worktrees were left on disk.")
+
+
+def cmd_projects(a):
+    plist = projects()
+    if not plist:
+        print("No projects. Add one: issue-pilot add --repo owner/name --base main --team ENG")
+    for p in plist:
+        print(f"{p['name']}\n  repo  {p['repo']}  (base {p.get('base', 'main')})\n  path  {p['path']}\n"
+              f"  match {p.get('match')}" + (f"\n  adr   {p['adr_dir']}" if p.get("adr_dir") else ""))
+        if a.validate:
+            probs = validate_match(p.get("match", {}))
+            print("  ✓ match values exist in Linear" if not probs else "".join(f"\n  ✗ {x}" for x in probs))
+
+
+def cmd_check(a):
+    """Explain which project an issue would go to, and why the others don't match."""
+    i = get_issue(a.issue)
+    labels = [l["name"] for l in i["labels"]["nodes"]]
+    proj = (i.get("project") or {}).get("name")
+    print(f"{i['identifier']}: {i['title']}\n  team {i['team']['key']} ({i['team']['name']}), "
+          f"project {proj or '-'}, labels {labels or '-'}\n")
+    chosen = match_project(i)
+    for p in projects():
+        m = p.get("match", {})
+        why = []
+        if "team" in m and m["team"].lower() not in (i["team"]["key"].lower(), i["team"]["name"].lower()):
+            why.append(f"team '{m['team']}' ≠ {i['team']['key']}/{i['team']['name']}")
+        if "project" in m and m["project"].lower() != (proj or "").lower():
+            why.append(f"project '{m['project']}' ≠ {proj or 'none'}")
+        if "label" in m and m["label"].lower() not in {l.lower() for l in labels}:
+            why.append(f"label '{m['label']}' not on issue")
+        mark = "→" if chosen and p["name"] == chosen["name"] else ("✓" if not why else "✗")
+        print(f"  {mark} {p['name']:<20} " + ("matches" + (" (but an earlier project wins)" if mark == "✓" else "")
+                                              if not why else "; ".join(why)))
+    if not chosen:
+        print(f"\nNo project matches. Fix with `issue-pilot edit <name> ...`, then `issue-pilot start {i['identifier']}`.")
 
 
 def cmd_status(a):
@@ -479,13 +604,28 @@ def main():
     ap = argparse.ArgumentParser(prog="issue-pilot", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("tick", help="poll Linear + GitHub once (run by the systemd timer)").set_defaults(f=cmd_tick)
+    def match_args(s, editing=False):
+        s.add_argument("--team", help="Linear team key or name, e.g. ENG or Engineering")
+        s.add_argument("--linear-project", help="Linear project name")
+        s.add_argument("--label", help="Linear label")
+        s.add_argument("--adr-dir", help="override ADR folder (default: agent detects, else docs/adrs)")
+        s.add_argument("--force", action="store_true", help="save even if Linear doesn't know the team/project/label")
+        if editing:
+            s.add_argument("--no-team", action="store_true", help="stop matching on team")
+            s.add_argument("--no-linear-project", action="store_true", help="stop matching on Linear project")
+            s.add_argument("--no-label", action="store_true", help="stop matching on label")
     s = sub.add_parser("add", help="add a project")
     s.add_argument("--repo", required=True, help="owner/name on GitHub")
     s.add_argument("--base", default="main")
     s.add_argument("--name"); s.add_argument("--path", help="local clone path (default ~/code/<repo>)")
-    s.add_argument("--team", help="Linear team key, e.g. CRU"); s.add_argument("--linear-project"); s.add_argument("--label")
-    s.add_argument("--adr-dir", help="override ADR folder (default: agent detects, else docs/adrs)")
-    s.set_defaults(f=cmd_add)
+    match_args(s); s.set_defaults(f=cmd_add)
+    s = sub.add_parser("edit", help="change a project (only the options you pass change)")
+    s.add_argument("name"); s.add_argument("--repo"); s.add_argument("--base"); s.add_argument("--path")
+    s.add_argument("--rename", help="new project name")
+    match_args(s, editing=True); s.set_defaults(f=cmd_edit)
+    s = sub.add_parser("remove", help="remove a project (leaves clone and worktrees)"); s.add_argument("name"); s.set_defaults(f=cmd_remove)
+    s = sub.add_parser("projects", help="list projects"); s.add_argument("--validate", action="store_true", help="check match values against Linear"); s.set_defaults(f=cmd_projects)
+    s = sub.add_parser("check", help="explain which project an issue matches"); s.add_argument("issue"); s.set_defaults(f=cmd_check)
     s = sub.add_parser("start", help="start an agent for an issue now"); s.add_argument("issue"); s.add_argument("--project"); s.set_defaults(f=cmd_start)
     s = sub.add_parser("resume", help="restart the agent for an issue in its worktree"); s.add_argument("issue"); s.set_defaults(f=cmd_resume)
     s = sub.add_parser("ask", help="(agent) ask the user a question on Telegram"); s.add_argument("issue"); s.add_argument("text"); s.set_defaults(f=cmd_ask)

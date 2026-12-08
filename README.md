@@ -49,7 +49,7 @@ cd ~/code/issue-pilot
 
 Your Telegram user ID: message [@userinfobot](https://t.me/userinfobot).
 
-## Add a project
+## Manage projects
 
 ```sh
 issue-pilot add --repo acme/web-app --base main --team ENG
@@ -57,9 +57,19 @@ issue-pilot add --repo acme/web-app --base main --team ENG
 # optional:           --path ~/src/web  --adr-dir docs/decisions  --name web
 ```
 
-This adds a block to `~/.config/issue-pilot/projects.toml` and clones the repo (default `~/code/<repo>`). Then start `herdr` and assign yourself an issue.
+`--team` accepts the team key (`ENG`) or the name shown in Linear (`Engineering`). Team, project and label values are checked against Linear when you save them; a typo is refused and the valid options are listed (`--force` saves anyway). `add` clones the repo (default `~/code/<repo>`). Then start `herdr` and assign yourself an issue.
 
-Issues that were already assigned to you when issue-pilot first ran are ignored. Start one by hand with `issue-pilot start ENG-123`. Assigned issues that match no project get a one-time Telegram note and are otherwise ignored.
+```sh
+issue-pilot projects [--validate]          # list projects; --validate re-checks match values against Linear
+issue-pilot check ENG-123                  # which project would this issue go to, and why not the others
+issue-pilot edit web --team ENG --no-label # change only what you pass; --no-team/--no-linear-project/--no-label drop a key
+issue-pilot edit web --base develop --rename web-app
+issue-pilot remove web                     # forget the project (clone and worktrees stay on disk)
+```
+
+Edits apply on the next poll, with no restart needed. An issue that was already skipped won't be picked up again automatically. After fixing the project, run `issue-pilot start ENG-123`.
+
+Issues that were already assigned to you when issue-pilot first ran are ignored. Assigned issues that match no project get a one-time Telegram note telling you how to check and fix the match.
 
 ## Using it
 
@@ -70,6 +80,7 @@ Issues that were already assigned to you when issue-pilot first ran are ignored.
 | See what's going on | `issue-pilot status`, or ask the bot "what are the agents doing?", or look at herdr |
 | Start an issue manually | `issue-pilot start ENG-123 [--project web]` |
 | Restart a dead agent | `issue-pilot resume ENG-123` (reopens its worktree, the agent picks up where it left off) |
+| See why an issue was ignored | `issue-pilot check ENG-123` |
 | Run a poll now | `issue-pilot tick` |
 | Read the log | `~/.local/state/issue-pilot/issue-pilot.log`, `journalctl --user -u issue-pilot` |
 

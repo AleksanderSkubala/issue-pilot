@@ -29,12 +29,14 @@ ln -sf "$REPO/bin/issue-pilot" "$HOME/.local/bin/issue-pilot"
 chmod +x "$REPO/bin/issue-pilot"
 say "linked ~/.local/bin/issue-pilot -> $REPO/bin/issue-pilot"
 
-# 2. Config (never overwrites your edits, except agent-brief.md with --refresh-brief, which keeps a backup)
-if [ "$REFRESH" = 1 ] && [ -e "$CONF/agent-brief.md" ]; then
-  cp "$CONF/agent-brief.md" "$CONF/agent-brief.md.bak-$(date +%Y%m%d%H%M%S)"; rm "$CONF/agent-brief.md"
-  say "refreshing agent-brief.md (backup kept)"
+# 2. Config (never overwrites your edits, except the briefs with --refresh-brief, which keeps backups)
+if [ "$REFRESH" = 1 ]; then
+  for f in agent-brief.md review-brief.md; do
+    [ -e "$CONF/$f" ] || continue
+    cp "$CONF/$f" "$CONF/$f.bak-$(date +%Y%m%d%H%M%S)"; rm "$CONF/$f"; say "refreshing $f (backup kept)"
+  done
 fi
-for f in settings.toml projects.toml agent-brief.md; do
+for f in settings.toml projects.toml agent-brief.md review-brief.md; do
   if [ ! -e "$CONF/$f" ]; then cp "$REPO/templates/$f" "$CONF/$f"; say "created $CONF/$f"; fi
 done
 [ -n "$CHAT_ID" ] && sed -i "s|^notify = .*|notify = \"telegram:$CHAT_ID\"|" "$CONF/settings.toml" && say "notify -> telegram:$CHAT_ID"

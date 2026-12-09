@@ -22,3 +22,11 @@ linear_states = { working = "In Progress", review = "In Review", merged = "Done"
 # When a PR is merged or closed: stop the agent, remove its worktree and herdr workspace (and the local
 # branch, if merged). A worktree with uncommitted changes or commits not in the PR is kept, and you're told.
 cleanup = true
+# Models (Hermes only). "" = Hermes' default model. model_provider "" = Hermes' configured provider.
+agent_model = "deepseek-v4.1-flash"   # the agent that does the work: cheap and fast
+review_model = "kimi-k3.1-pro"        # the independent reviewer: stronger
+model_provider = "opencode-go"
+# Independent review before the PR (step C2): a separate agent reviews the code and the ticket's acceptance criteria
+review = true
+review_rounds = 1          # reviews per issue
+review_timeout_min = 45    # give up on a stuck reviewer after this long

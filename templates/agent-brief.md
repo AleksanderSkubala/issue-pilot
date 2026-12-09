@@ -31,7 +31,7 @@ issue-pilot ask {{id}} \
   (often short, like `1A, 2B`). Don't guess while waiting.
 
 Progress notes for yourself or for anyone checking status: `issue-pilot notify {{id}} "<note>"`. These are logged only,
-never sent to Telegram. Write one at each step boundary (A→B→C→D).
+never sent to Telegram. Write one at each step boundary (A→B→C→C2→D).
 
 ## Workflow
 
@@ -62,6 +62,14 @@ never sent to Telegram. Write one at each step boundary (A→B→C→D).
 4. Only interrupt {{user_name}} for real roadblocks: requirements contradict, a decision is irreversible or risky,
    access/credentials are missing, or you've been stuck on the same failure after several genuine attempts.
    Use the structured ask and wait.
+
+### C2. Independent review
+1. Commit everything, then run `issue-pilot review {{id}}` and **end your turn**. A separate reviewer (a stronger model that
+   hasn't seen your reasoning) checks the code and whether the ticket's acceptance criteria are met.
+2. Its result arrives here as a message starting with "Independent review for {{id}}", pointing to a review file.
+   Apply every item under "Required fixes". If you're confident a fix is wrong, skip it and explain why in the PR description.
+   Optional suggestions are your call. Run the tests again and commit.
+3. If the command says the review limit is reached or review is disabled, continue with D.
 
 ### D. Open the PR
 1. `git push -u origin {{branch}}`

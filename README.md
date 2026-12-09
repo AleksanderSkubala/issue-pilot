@@ -6,13 +6,17 @@ Assign yourself a Linear issue and an AI agent picks it up in its own git worktr
 Linear issue assigned to you
    │  (polled every 2 min)
    ▼
-herdr worktree named after the issue (e.g. ENG-123) ──► Hermes agent (--yolo) inside it
+herdr worktree named after the issue (e.g. ENG-123) ──► Hermes agent (--yolo, agent_model, e.g. deepseek-v4.1-flash)
+   Linear ──► In Progress
    A. analyze ── wrong repo? ──► `issue-pilot move` ──► fresh agent in the right repo, with handoff notes
               ── decision needed? ──► Telegram "❓ DECISION NEEDED" ──► you reply "[ENG-123] 1A, 2B" ──► back to the agent
    B. write ADR (existing ADR folder, else docs/adrs)
    C. implement + test, signed commits
-   D. push, open PR ──► Telegram "✅ PR opened"
+   C2. independent review ──► separate reviewer agent in a side pane (review_model, e.g. kimi-k3.1-pro)
+       checks code quality + the ticket's acceptance criteria ──► one numbered fix list ──► main agent applies it
+   D. push, open PR ──► Telegram "✅ PR opened", Linear ──► In Review
    E. you comment on the PR ──► comments forwarded to the agent ──► back to C
+   PR merged ──► Linear ──► Done, agent stopped, worktree + herdr workspace + local branch removed
 ```
 
 It is a single Python script (stdlib only) that glues together:
@@ -101,6 +105,18 @@ Progress is never pushed to you. Ask the bot ("status", "what's ENG-123 doing?")
 
 Each agent's brief lists all configured repos. If the ticket belongs elsewhere (common with microservices), the agent writes handoff notes and runs `issue-pilot move ENG-123 --project <name>` (or `--repo owner/name` for an unconfigured repo, which is added as a target-only project that never auto-matches). On the next poll the old agent is stopped, its pane and worktree are kept, and a new agent starts in the target repo with the notes. If the right repo is ambiguous, the agent asks instead.
 
+## Independent review (step C2) and models
+
+The agent doing the work runs on a cheap, fast model (`agent_model`, default `deepseek-v4.1-flash`). Before opening the PR, it commits and runs `issue-pilot review <ID>`. On the next poll, a **separate** Hermes agent opens in a pane next to it, in the same worktree, on a stronger model (`review_model`, default `kimi-k3.1-pro`). The reviewer gets only the ticket and the diff, not the implementer's reasoning, so it isn't anchored on it. It doesn't change any code. It:
+
+1. checks every acceptance criterion in the ticket (Met / Partially met / Not met, with evidence),
+2. reviews the code: correctness, tests (it runs them), fit with the repo's conventions, security, readability,
+3. writes a single **Required fixes** list (plus a criteria table and optional suggestions) to a review file, and runs `issue-pilot review-done <ID>`.
+
+The poller then closes the reviewer pane and hands the file to the main agent, which applies the fixes and opens the PR. Settings: `review` (on/off), `review_rounds` (default 1), `review_timeout_min` (a stuck reviewer is stopped and the agent continues), `model_provider`. The reviewer's instructions are in `~/.config/issue-pilot/review-brief.md`.
+
+Per-agent models work with `agent_kind = "hermes"`. Any model your provider offers can be used (for OpenCode Go: `curl -s https://opencode.ai/zen/go/v1/models -H "Authorization: Bearer $KEY"`).
+
 ## Linear status and cleanup
 
 - **Linear status:** agent started → **In Progress**, PR opened → **In Review**, PR merged → **Done**. Issues only move forward, never back, so one already set to Done by Linear's GitHub integration is left alone. State names are configurable per install (`linear_states` in settings.toml). Turn this off with `linear_status = false`.
@@ -125,8 +141,8 @@ herdr must be running for new issues and review comments to be processed. If it 
 
 ## Configuration
 
-- `~/.config/issue-pilot/settings.toml`: notification target, your name, herdr session, agent kind and arguments (default `hermes --yolo`), worktree location, Linear status mapping, and cleanup.
-- `~/.config/issue-pilot/agent-brief.md`: the agent's instructions, i.e. the A–E workflow and the hard rules. Edit freely. Placeholders: `{{id}} {{title}} {{url}} {{description}} {{repo}} {{base}} {{branch}} {{worktree}} {{project_name}} {{known_projects}} {{adr_dir}} {{team}} {{project}} {{user_name}}`. After upgrading, `./install.sh --refresh-brief` picks up the new default brief.
+- `~/.config/issue-pilot/settings.toml`: notification target, your name, herdr session, agent kind and arguments (default `hermes --yolo`), worktree location, models, independent review, Linear status mapping, and cleanup. `ISSUE_PILOT_CONF_DIR` / `ISSUE_PILOT_STATE_DIR` override the config and state folders.
+- `~/.config/issue-pilot/agent-brief.md`: the agent's instructions, i.e. the A–E workflow and the hard rules. `review-brief.md` is the reviewer's. Edit freely. Placeholders: `{{id}} {{title}} {{url}} {{description}} {{repo}} {{base}} {{branch}} {{worktree}} {{project_name}} {{known_projects}} {{adr_dir}} {{team}} {{project}} {{user_name}}`. After upgrading, `./install.sh --refresh-brief` picks up the new default brief.
 - **Per repo:** commit a `.issue-pilot.md` (or `AGENTS.md`) with repo-specific instructions such as test commands or conventions. The agent reads it during analysis.
 
 Agents mark their own PR comments with a leading 🤖 so they aren't re-forwarded as review feedback.

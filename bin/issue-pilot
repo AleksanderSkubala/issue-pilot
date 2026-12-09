@@ -8,15 +8,17 @@ import argparse, fcntl, json, os, re, subprocess, sys, time, tomllib, urllib.req
 from pathlib import Path
 
 HOME = Path.home()
-CONF_DIR = HOME / ".config/issue-pilot"
+CONF_DIR = Path(os.environ.get("ISSUE_PILOT_CONF_DIR") or HOME / ".config/issue-pilot")
 PROJECTS = CONF_DIR / "projects.toml"
 SETTINGS = CONF_DIR / "settings.toml"
 BRIEF_TPL = CONF_DIR / "agent-brief.md"
-STATE_DIR = HOME / ".local/state/issue-pilot"
+STATE_DIR = Path(os.environ.get("ISSUE_PILOT_STATE_DIR") or HOME / ".local/state/issue-pilot")
 STATE = STATE_DIR / "state.json"
 LOG = STATE_DIR / "issue-pilot.log"
 WAITING = STATE_DIR / "waiting"   # <ID> exists = agent waiting for the user's answer
 MOVES = STATE_DIR / "moves"       # <ID>.json = agent asked to move the issue to another repo
+REVIEWS = STATE_DIR / "reviews"   # <ID>.request (agent asks) / <ID>-<n>.md (review) / <ID>-<n>.done (reviewer finished)
+REVIEW_TPL = CONF_DIR / "review-brief.md"
 UPDATES = STATE_DIR / "updates"   # <ID>.log = agent progress notes (not sent to Telegram)
 BOT_MARK = "🤖"  # PR comments starting with this are the agent's own and are ignored
 
@@ -40,7 +42,9 @@ def settings():
     s = {"notify": "telegram", "user_name": "your human", "herdr_session": "", "agent_kind": "hermes", "agent_args": ["--yolo"],
          "worktrees_dir": "", "poll_comments": True,
          "linear_status": True, "linear_states": {"working": "In Progress", "review": "In Review", "merged": "Done"},
-         "cleanup": True}
+         "cleanup": True,
+         "agent_model": "", "review_model": "", "model_provider": "",
+         "review": True, "review_rounds": 1, "review_timeout_min": 45}
     if SETTINGS.exists():
         s.update(tomllib.loads(SETTINGS.read_text()))
     return s
@@ -91,6 +95,15 @@ def herdr(*args):
         return json.loads(out) if out else {}
     except json.JSONDecodeError:
         return {"raw": out}
+
+
+def agent_cli_args(model):
+    """Arguments after `--` for `herdr agent start`; adds a per-agent model for Hermes."""
+    s = settings()
+    args = list(s["agent_args"])
+    if model and s["agent_kind"] == "hermes":
+        args += ["chat", "-m", model] + (["--provider", s["model_provider"]] if s["model_provider"] else [])
+    return args
 
 
 def herdr_pre():
@@ -262,6 +275,12 @@ def ensure_workspace(p, repo_path):
     return ws
 
 
+def with_overrides(text):
+    """Agents' shells (e.g. Hermes) scrub unknown env vars, so spell out dir overrides inside each command."""
+    pre = " ".join(f"{k}={os.environ[k]}" for k in ("ISSUE_PILOT_CONF_DIR", "ISSUE_PILOT_STATE_DIR") if os.environ.get(k))
+    return re.sub(r"(?<![.\w/-])issue-pilot (?=[a-z])", f"{pre} issue-pilot ", text) if pre else text
+
+
 def render_brief(issue, p, wt_path, handoff=None):
     tpl = BRIEF_TPL.read_text()
     known = "\n".join(f"- `{x['name']}`: {x['repo']}" + (" (this worktree)" if x["name"] == p["name"] else "")
@@ -276,6 +295,7 @@ def render_brief(issue, p, wt_path, handoff=None):
     }
     for k, v in vals.items():
         tpl = tpl.replace("{{" + k + "}}", v)
+    tpl = with_overrides(tpl)
     if handoff:
         tpl += (f"\n\n## Handoff\nThis issue was moved here from another repo by a previous agent. Read its notes first "
                 f"and don't redo analysis or re-ask questions already answered there:\n`{handoff}`\n")
@@ -298,7 +318,7 @@ def dispatch(issue, p, st, handoff=None, moved_from=None):
         raise RuntimeError(f"worktree create returned no pane: {res}")
     name = agent_name(iid)
     herdr("agent", "start", name, "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000",
-          "--", *s["agent_args"])
+          "--", *agent_cli_args(s["agent_model"]))
     brief = STATE_DIR / "briefs" / f"{iid}.md"
     brief.write_text(render_brief(issue, p, wt_path, handoff))
     deliver(name, f"Read your task brief at {brief} and follow it exactly, starting with step A.", brief.name)
@@ -426,6 +446,103 @@ def sync_issue(iid, rec, st):
     rec["pending_comments"] = []
     rec["status"] = "addressing_review"
     log(f"{iid}: forwarded {len(pending)} comments")
+
+
+def spawn_reviewer(iid, rec, st):
+    """Start an independent reviewer agent (stronger model) in a pane next to the main agent."""
+    s = settings()
+    n = rec.get("reviews_done", 0) + 1
+    issue = get_issue(iid)
+    p = next((x for x in projects() if x["name"] == rec["project"]), {})
+    base = p.get("base", "main")
+    out = REVIEWS / f"{iid}-{n}.md"
+    tpl = REVIEW_TPL.read_text()
+    vals = {"id": iid, "title": issue["title"], "url": issue["url"], "description": issue.get("description") or "(no description)",
+            "repo": rec["repo"], "base": base, "worktree": rec["worktree"], "output": str(out), "round": str(n)}
+    for k, v in vals.items():
+        tpl = tpl.replace("{{" + k + "}}", v)
+    brief = STATE_DIR / "briefs" / f"{iid}-review-{n}.md"
+    brief.write_text(with_overrides(tpl))
+    res = herdr("pane", "split", "--pane", rec["pane"], "--direction", "right", "--cwd", rec["worktree"], "--no-focus")
+    pane = find_key(res, "pane_id")
+    name = (rec["agent"] + "-review")[:32]
+    herdr("agent", "start", name, "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000",
+          "--", *agent_cli_args(s["review_model"] or s["agent_model"]))
+    deliver(name, f"Read your review brief at {brief} and follow it exactly.", brief.name)
+    rec["review"] = {"round": n, "agent": name, "pane": pane, "file": str(out), "started": time.time()}
+    rec["status"] = "reviewing"
+    log(f"{iid}: reviewer {name} started (round {n}, model {s['review_model'] or 'default'})")
+
+
+def stop_reviewer(rec):
+    rv = rec.get("review") or {}
+    if rv.get("agent"):  # keep the reviewer's transcript for debugging
+        out = run(herdr_pre() + ["agent", "read", rv["agent"], "--source", "recent-unwrapped", "--lines", "400"], check=False).stdout
+        if out and rv.get("file"):
+            Path(rv["file"]).with_suffix(".log").write_text(out)
+    for key in ("ctrl+c", "ctrl+c"):
+        run(herdr_pre() + ["agent", "send-keys", rv.get("agent", ""), key], check=False)
+        time.sleep(1)
+    if rv.get("pane"):
+        run(herdr_pre() + ["pane", "close", rv["pane"]], check=False)
+
+
+def sync_review(iid, rec, st):
+    """Start requested reviews; hand finished ones to the main agent. True if a review is in progress."""
+    req = REVIEWS / f"{iid}.request"
+    rv = rec.get("review")
+    if not rv:
+        if req.exists():
+            req.unlink()
+            try:
+                spawn_reviewer(iid, rec, st)
+            except Exception as e:
+                log(f"{iid}: reviewer failed to start: {e}")
+                notify(f"[{iid}] ❌ System: couldn't start the code reviewer: {e}")
+                deliver(rec["agent"], f"Independent review for {iid} could not run ({e}). Continue with step D.",
+                        f"Independent review for {iid}")
+                return False
+            return True
+        return False
+    done = Path(rv["file"]).with_suffix(".done")
+    written = Path(rv["file"]).exists() and re.search(r"verdict:", Path(rv["file"]).read_text(), re.I)
+    if not done.exists() and written and agent_ready(rv["agent"]):
+        # fallback for a reviewer that forgot review-done: same file, idle on two consecutive polls
+        mtime = Path(rv["file"]).stat().st_mtime
+        if rv.get("idle_mtime") == mtime:
+            log(f"{iid}: review file complete and reviewer idle without review-done; treating as finished")
+            done.touch()
+        else:
+            rv["idle_mtime"] = mtime
+            return True
+    elif not done.exists():
+        rv.pop("idle_mtime", None)
+    if done.exists():
+        stop_reviewer(rec)
+        text = Path(rv["file"]).read_text() if Path(rv["file"]).exists() else ""
+        verdict = "LGTM" if re.search(r"verdict:\s*\**\s*lgtm", text, re.I) else "CHANGES NEEDED"
+        deliver(rec["agent"],
+                f"Independent review for {iid} (round {rv['round']}) is done. Verdict: {verdict}. "
+                f"Read it at {rv['file']}. Apply every item under 'Required fixes' (if you reject one, say why in the PR "
+                f"description), commit, then continue with step D.", f"Independent review for {iid}")
+        rec["reviews_done"] = rv["round"]
+        rec["review"] = None
+        rec["status"] = "addressing_review_findings"
+        log(f"{iid}: review round {rv['round']} delivered ({verdict})")
+        return False
+    gone = agent_ready(rv["agent"]) is None
+    if gone or time.time() - rv["started"] > settings()["review_timeout_min"] * 60:
+        why = "the reviewer exited" if gone else "it timed out"
+        stop_reviewer(rec)
+        rec["reviews_done"] = rv["round"]
+        rec["review"] = None
+        rec["status"] = "implementing"
+        notify(f"[{iid}] ❌ System: the code review didn't finish ({why}); the agent continues without it.")
+        deliver(rec["agent"], f"Independent review for {iid} didn't finish ({why}). Continue with step D.",
+                f"Independent review for {iid}")
+        log(f"{iid}: review round {rv['round']} failed ({why})")
+        return False
+    return True
 
 
 def workspace_for_path(path):
@@ -559,6 +676,12 @@ def cmd_tick(a):
             save_state(st)
             continue
         try:
+            if rec["status"] not in ("merged", "closed") and sync_review(iid, rec, st):
+                save_state(st)
+                continue
+        except Exception as e:
+            log(f"review {iid} failed: {e}")
+        try:
             sync_issue(iid, rec, st)
         except Exception as e:
             log(f"sync {iid} failed: {e}")
@@ -646,6 +769,40 @@ def cmd_move(a):
           "Stop working on this issue now: end your turn and do nothing else.")
 
 
+def cmd_review(a):
+    """(main agent) Request an independent review of the committed work before opening the PR."""
+    s = settings()
+    st = load_state()
+    rec = st["issues"].get(a.issue)
+    if not rec:
+        sys.exit(f"Unknown issue {a.issue}")
+    if not s["review"]:
+        sys.exit("Independent review is disabled. Continue with step D.")
+    if rec.get("reviews_done", 0) >= s["review_rounds"]:
+        sys.exit(f"Review limit reached ({s['review_rounds']} round(s)). Continue with step D.")
+    if rec.get("review") or (REVIEWS / f"{a.issue}.request").exists():
+        sys.exit("A review is already requested or running. End your turn and wait.")
+    if run(["git", "-C", rec["worktree"], "status", "--porcelain"], check=False).stdout.strip():
+        sys.exit("Commit your work first: the reviewer looks at committed changes only.")
+    REVIEWS.mkdir(parents=True, exist_ok=True)
+    (REVIEWS / f"{a.issue}.request").touch()
+    print("Review requested. A separate reviewer starts within ~2 minutes. End your turn now; the findings arrive "
+          f"as a message starting with 'Independent review for {a.issue}'.")
+
+
+def cmd_review_done(a):
+    """(reviewer) Mark the review file as finished; the poller hands it to the main agent."""
+    st = load_state()
+    rv = (st["issues"].get(a.issue) or {}).get("review")
+    if not rv:
+        sys.exit(f"No review is running for {a.issue}")
+    f = Path(rv["file"])
+    if not f.exists() or not re.search(r"verdict:", f.read_text(), re.I):
+        sys.exit(f"Write the review to {f} first, including a 'Verdict:' line.")
+    f.with_suffix(".done").touch()
+    print("Thanks. The review will be handed to the main agent; you're done. End your turn.")
+
+
 def cmd_peek(a):
     """What is the agent doing? Progress notes + the tail of its terminal (for the Telegram bot)."""
     st = load_state()
@@ -687,7 +844,7 @@ def cmd_resume(a):
     ws = ensure_workspace(p, expand(p["path"]))
     res = herdr("worktree", "open", "--workspace", ws, "--path", rec["worktree"], "--no-focus")
     pane = find_key(res, "pane_id")
-    herdr("agent", "start", rec["agent"], "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000", "--", *s["agent_args"])
+    herdr("agent", "start", rec["agent"], "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000", "--", *agent_cli_args(s["agent_model"]))
     brief = STATE_DIR / "briefs" / f"{a.issue}.md"
     deliver(rec["agent"], f"You were restarted. Read your brief at {brief}, then inspect the worktree, "
           f"git log and the PR (if any) to see where you left off, and continue from there.", "You were restarted")
@@ -885,6 +1042,8 @@ def main():
     s = sub.add_parser("move", help="(agent) move this issue to another repo")
     s.add_argument("issue"); s.add_argument("--project", help="configured project name"); s.add_argument("--repo", help="owner/name")
     s.add_argument("--notes", help="handoff notes (text or a file path) for the next agent"); s.set_defaults(f=cmd_move)
+    s = sub.add_parser("review", help="(agent) request an independent code review before the PR"); s.add_argument("issue"); s.set_defaults(f=cmd_review)
+    s = sub.add_parser("review-done", help="(reviewer) hand the finished review back"); s.add_argument("issue"); s.set_defaults(f=cmd_review_done)
     s = sub.add_parser("peek", help="show what an issue's agent is doing"); s.add_argument("issue")
     s.add_argument("--lines", type=int, default=40); s.set_defaults(f=cmd_peek)
     s = sub.add_parser("resume", help="restart the agent for an issue in its worktree"); s.add_argument("issue"); s.set_defaults(f=cmd_resume)

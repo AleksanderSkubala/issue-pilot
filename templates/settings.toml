@@ -23,8 +23,11 @@ linear_states = { working = "In Progress", review = "In Review", merged = "Done"
 # branch, if merged). A worktree with uncommitted changes or commits not in the PR is kept, and you're told.
 cleanup = true
 # Models (Hermes only). "" = Hermes' default model. model_provider "" = Hermes' configured provider.
-agent_model = "deepseek-v4.1-flash"   # the agent that does the work: cheap and fast
-review_model = "kimi-k3.1-pro"        # the independent reviewer: stronger
+# One agent works through each issue. It plans (A: analysis, gaps, questions; B: ADR) on plan_model, then switches
+# itself to agent_model for implementation, PR and review comments (C–E), keeping its context.
+plan_model = "kimi-k3.1-pro"          # planning: stronger ("" = use agent_model throughout)
+agent_model = "deepseek-v4.1-flash"   # implementation: cheap and fast
+review_model = "kimi-k3.1-pro"        # the independent reviewer (C2): stronger
 model_provider = "opencode-go"
 # Independent review before the PR (step C2): a separate agent reviews the code and the ticket's acceptance criteria
 review = true

@@ -6,13 +6,16 @@ Assign yourself a Linear issue and an AI agent picks it up in its own git worktr
 Linear issue assigned to you
    │  (polled every 2 min)
    ▼
-herdr worktree named after the issue (e.g. ENG-123) ──► Hermes agent (--yolo, agent_model, e.g. deepseek-v4.1-flash)
+herdr worktree named after the issue (e.g. ENG-123) ──► Hermes agent (--yolo)
    Linear ──► In Progress
-   A. analyze ── wrong repo? ──► `issue-pilot move` ──► fresh agent in the right repo, with handoff notes
+ ┌ planning, on plan_model (stronger, e.g. kimi-k3.1-pro)
+   A. analyze, look for gaps ── wrong repo? ──► `issue-pilot move` ──► fresh agent in the right repo, with handoff notes
               ── decision needed? ──► Telegram "❓ DECISION NEEDED" ──► you reply "[ENG-123] 1A, 2B" ──► back to the agent
-   B. write ADR (existing ADR folder, else docs/adrs)
+   B. write ADR (existing ADR folder, else docs/adrs) + implementation plan
+ └ `issue-pilot plan-done` ──► same agent switched to agent_model, context kept
+ ┌ implementation, on agent_model (cheap and fast, e.g. deepseek-v4.1-flash)
    C. implement + test, signed commits
-   C2. independent review ──► separate reviewer agent in a side pane (review_model, e.g. kimi-k3.1-pro)
+   C2. independent review ──► separate reviewer agent in a side pane (review_model, stronger, e.g. kimi-k3.1-pro)
        checks code quality + the ticket's acceptance criteria ──► one numbered fix list ──► main agent applies it
    D. push, open PR ──► Telegram "✅ PR opened", Linear ──► In Review
    E. you comment on the PR ──► comments forwarded to the agent ──► back to C
@@ -105,9 +108,21 @@ Progress is never pushed to you. Ask the bot ("status", "what's ENG-123 doing?")
 
 Each agent's brief lists all configured repos. If the ticket belongs elsewhere (common with microservices), the agent writes handoff notes and runs `issue-pilot move ENG-123 --project <name>` (or `--repo owner/name` for an unconfigured repo, which is added as a target-only project that never auto-matches). On the next poll the old agent is stopped, its pane and worktree are kept, and a new agent starts in the target repo with the notes. If the right repo is ambiguous, the agent asks instead.
 
-## Independent review (step C2) and models
+## Models: plan strong, implement cheap, review strong
 
-The agent doing the work runs on a cheap, fast model (`agent_model`, default `deepseek-v4.1-flash`). Before opening the PR, it commits and runs `issue-pilot review <ID>`. On the next poll, a **separate** Hermes agent opens in a pane next to it, in the same worktree, on a stronger model (`review_model`, default `kimi-k3.1-pro`). The reviewer gets only the ticket and the diff, not the implementer's reasoning, so it isn't anchored on it. It doesn't change any code. It:
+Each issue uses two models in three phases:
+
+| Phase | Steps | Model | Setting |
+|---|---|---|---|
+| Planning | A analyze, find gaps, ask you; B ADR + implementation plan | stronger | `plan_model` (e.g. `kimi-k3.1-pro`) |
+| Implementation | C code + tests, D PR, E review comments | cheap and fast | `agent_model` (e.g. `deepseek-v4.1-flash`) |
+| Review | C2 independent review | stronger | `review_model` (e.g. `kimi-k3.1-pro`) |
+
+Planning and implementation are the **same agent**. When the ADR is committed and the plan written, the agent runs `issue-pilot plan-done <ID>` and ends its turn. On the next poll it's switched to `agent_model` with Hermes' `/model … --session`, so it keeps the whole conversation (your answers, the plan) and doesn't touch your global Hermes config. If an agent skips `plan-done`, it's switched anyway before the review or PR comments reach it. Set `plan_model = ""` to use `agent_model` throughout.
+
+## Independent review (step C2)
+
+The agent doing the work is on the cheap model at this point. Before opening the PR, it commits and runs `issue-pilot review <ID>`. On the next poll, a **separate** Hermes agent opens in a pane next to it, in the same worktree, on a stronger model (`review_model`, default `kimi-k3.1-pro`). The reviewer gets only the ticket and the diff, not the implementer's reasoning, so it isn't anchored on it. It doesn't change any code. It:
 
 1. checks every acceptance criterion in the ticket (Met / Partially met / Not met, with evidence),
 2. reviews the code: correctness, tests (it runs them), fit with the repo's conventions, security, readability,

@@ -19,6 +19,7 @@ WAITING = STATE_DIR / "waiting"   # <ID> exists = agent waiting for the user's a
 MOVES = STATE_DIR / "moves"       # <ID>.json = agent asked to move the issue to another repo
 REVIEWS = STATE_DIR / "reviews"   # <ID>.request (agent asks) / <ID>-<n>.md (review) / <ID>-<n>.done (reviewer finished)
 REVIEW_TPL = CONF_DIR / "review-brief.md"
+PHASES = STATE_DIR / "phases"     # <ID> = agent finished planning (A+B); switch it to the implementation model
 UPDATES = STATE_DIR / "updates"   # <ID>.log = agent progress notes (not sent to Telegram)
 BOT_MARK = "🤖"  # PR comments starting with this are the agent's own and are ignored
 
@@ -43,7 +44,7 @@ def settings():
          "worktrees_dir": "", "poll_comments": True,
          "linear_status": True, "linear_states": {"working": "In Progress", "review": "In Review", "merged": "Done"},
          "cleanup": True,
-         "agent_model": "", "review_model": "", "model_provider": "",
+         "agent_model": "", "plan_model": "", "review_model": "", "model_provider": "",
          "review": True, "review_rounds": 1, "review_timeout_min": 45}
     if SETTINGS.exists():
         s.update(tomllib.loads(SETTINGS.read_text()))
@@ -133,6 +134,43 @@ def deliver(name, text, marker):
                 return True
         log(f"prompt to {name} not visible after attempt {attempt + 1}")
     raise RuntimeError(f"could not deliver prompt to agent {name}")
+
+
+def plan_model():
+    """Model for planning (steps A+B), or None when planning uses the implementation model."""
+    s = settings()
+    m = s["plan_model"]
+    return m if m and s["agent_kind"] == "hermes" and m != s["agent_model"] else None
+
+
+def switch_model(name, model):
+    """Switch a running Hermes agent's model for its session (keeps the conversation). One retry."""
+    prov = settings()["model_provider"]
+    cmd = f"/model {model}" + (f" --provider {prov}" if prov else "") + " --session"
+    for attempt in range(2):
+        run(herdr_pre() + ["agent", "wait", name, "--until", "idle", "--timeout", "120000"], check=False)
+        time.sleep(3)
+        run(herdr_pre() + ["agent", "prompt", name, cmd], check=False)
+        for _ in range(15):
+            time.sleep(2)
+            out = run(herdr_pre() + ["agent", "read", name, "--source", "recent-unwrapped", "--lines", "60"], check=False).stdout
+            if f"Model switched: {model}" in out:
+                return True
+        log(f"model switch of {name} to {model} not confirmed (attempt {attempt + 1})")
+    return False
+
+
+def ensure_impl_model(iid, rec):
+    """Leave the planning phase: put the main agent on the implementation model (idempotent)."""
+    if rec.get("phase") != "planning":
+        return
+    if plan_model():
+        model = settings()["agent_model"]
+        if switch_model(rec["agent"], model):
+            log(f"{iid}: switched {rec['agent']} to {model}")
+        else:
+            notify(f"[{iid}] ⚠️ System: couldn't switch the agent to {model}; it continues on the planning model.")
+    rec["phase"] = "implementing"
 
 
 def find_key(obj, key):
@@ -302,9 +340,10 @@ def render_brief(issue, p, wt_path, handoff=None):
     return tpl
 
 
-def dispatch(issue, p, st, handoff=None, moved_from=None):
+def dispatch(issue, p, st, handoff=None, moved_from=None, phase=None):
     iid = issue["identifier"]
     s = settings()
+    phase = phase or ("planning" if plan_model() else "implementing")
     repo_path = ensure_repo(p)
     ws = ensure_workspace(p, repo_path)
     wt_root = expand(s["worktrees_dir"]) if s["worktrees_dir"] else repo_path.parent / f"{repo_path.name}.worktrees"
@@ -318,14 +357,14 @@ def dispatch(issue, p, st, handoff=None, moved_from=None):
         raise RuntimeError(f"worktree create returned no pane: {res}")
     name = agent_name(iid)
     herdr("agent", "start", name, "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000",
-          "--", *agent_cli_args(s["agent_model"]))
+          "--", *agent_cli_args(plan_model() if phase == "planning" else s["agent_model"]))
     brief = STATE_DIR / "briefs" / f"{iid}.md"
     brief.write_text(render_brief(issue, p, wt_path, handoff))
     deliver(name, f"Read your task brief at {brief} and follow it exactly, starting with step A.", brief.name)
     st["issues"][iid] = {"project": p["name"], "repo": p["repo"], "agent": name, "pane": pane,
                          "worktree": str(wt_path), "status": "analyzing", "title": issue["title"],
                          "pr": None, "seen_comments": [], "pending_comments": [],
-                         "moved_from": moved_from, "workspace": wt_ws}
+                         "moved_from": moved_from, "workspace": wt_ws, "phase": phase}
     (WAITING / iid).unlink(missing_ok=True)
     try_linear(iid, "working")
     if moved_from:
@@ -353,7 +392,7 @@ def process_move(iid, rec, st):
     retired = (rec["agent"] + "-old")[:32]
     run(herdr_pre() + ["agent", "send-keys", rec["agent"], "ctrl+c"], check=False)
     run(herdr_pre() + ["agent", "rename", rec["agent"], retired], check=False)
-    dispatch(get_issue(iid), target, st, handoff=req.get("notes_file"), moved_from=old)
+    dispatch(get_issue(iid), target, st, handoff=req.get("notes_file"), moved_from=old, phase=rec.get("phase"))
     req_file.unlink()
 
 
@@ -439,6 +478,7 @@ def sync_issue(iid, rec, st):
         rec["pending_comments"] = pending  # agent busy or waiting on a question; deliver next tick
         return
     text = "\n\n".join(f"- [{c['where']}] {c['user']}: {c['body']}\n  {c['url']}" for c in pending)
+    ensure_impl_model(iid, rec)
     deliver(rec["agent"],
           f"New review comments on your PR {rec['pr']['url']}. Go back to step C: address each one, "
           f"commit and push. Comments:\n\n{text}", "New review comments")
@@ -494,6 +534,7 @@ def sync_review(iid, rec, st):
     if not rv:
         if req.exists():
             req.unlink()
+            ensure_impl_model(iid, rec)  # in case the agent skipped plan-done
             try:
                 spawn_reviewer(iid, rec, st)
             except Exception as e:
@@ -543,6 +584,20 @@ def sync_review(iid, rec, st):
         log(f"{iid}: review round {rv['round']} failed ({why})")
         return False
     return True
+
+
+def sync_phase(iid, rec):
+    """Agent ran plan-done: once it is idle, switch it to the implementation model and tell it to go on."""
+    f = PHASES / iid
+    if not f.exists() or not agent_ready(rec["agent"]):
+        return
+    f.unlink()
+    ensure_impl_model(iid, rec)
+    rec["status"] = "implementing"
+    deliver(rec["agent"], f"Planning done for {iid}. You are now on the implementation model "
+            f"({settings()['agent_model'] or 'default'}). Continue with step C, following your plan and the ADR.",
+            f"Planning done for {iid}")
+    log(f"{iid}: planning finished")
 
 
 def workspace_for_path(path):
@@ -676,6 +731,11 @@ def cmd_tick(a):
             save_state(st)
             continue
         try:
+            if rec["status"] not in ("merged", "closed"):
+                sync_phase(iid, rec)
+        except Exception as e:
+            log(f"phase {iid} failed: {e}")
+        try:
             if rec["status"] not in ("merged", "closed") and sync_review(iid, rec, st):
                 save_state(st)
                 continue
@@ -769,6 +829,23 @@ def cmd_move(a):
           "Stop working on this issue now: end your turn and do nothing else.")
 
 
+def cmd_plan_done(a):
+    """(main agent) Planning (A+B) is finished; switch to the implementation model."""
+    st = load_state()
+    rec = st["issues"].get(a.issue)
+    if not rec:
+        sys.exit(f"Unknown issue {a.issue}")
+    if rec.get("phase") != "planning" or not plan_model():
+        print("Continue with step C now.")
+        return
+    if run(["git", "-C", rec["worktree"], "status", "--porcelain"], check=False).stdout.strip():
+        sys.exit("Commit the ADR first, then run this again.")
+    PHASES.mkdir(parents=True, exist_ok=True)
+    (PHASES / a.issue).touch()
+    print(f"Planning recorded. End your turn now. Within ~2 minutes you'll be switched to the implementation model and get "
+          f"a message starting with 'Planning done for {a.issue}'; then continue with step C.")
+
+
 def cmd_review(a):
     """(main agent) Request an independent review of the committed work before opening the PR."""
     s = settings()
@@ -809,7 +886,7 @@ def cmd_peek(a):
     rec = st["issues"].get(a.issue)
     if not rec:
         sys.exit(f"Unknown issue {a.issue}. Known: {list(st['issues'])}")
-    print(f"{a.issue}: {rec.get('title', '')}\nrepo {rec['repo']} | status {rec['status']} | "
+    print(f"{a.issue}: {rec.get('title', '')}\nrepo {rec['repo']} | status {rec['status']} | phase {rec.get('phase', '-')} | "
           f"waiting for you: {'yes' if (WAITING / a.issue).exists() else 'no'} | PR {rec['pr']['url'] if rec.get('pr') else '-'}")
     upd = UPDATES / f"{a.issue}.log"
     if upd.exists():
@@ -844,7 +921,8 @@ def cmd_resume(a):
     ws = ensure_workspace(p, expand(p["path"]))
     res = herdr("worktree", "open", "--workspace", ws, "--path", rec["worktree"], "--no-focus")
     pane = find_key(res, "pane_id")
-    herdr("agent", "start", rec["agent"], "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000", "--", *agent_cli_args(s["agent_model"]))
+    herdr("agent", "start", rec["agent"], "--kind", s["agent_kind"], "--pane", pane, "--timeout", "120000",
+          "--", *agent_cli_args(plan_model() if rec.get("phase") == "planning" else s["agent_model"]))
     brief = STATE_DIR / "briefs" / f"{a.issue}.md"
     deliver(rec["agent"], f"You were restarted. Read your brief at {brief}, then inspect the worktree, "
           f"git log and the PR (if any) to see where you left off, and continue from there.", "You were restarted")
@@ -1042,6 +1120,7 @@ def main():
     s = sub.add_parser("move", help="(agent) move this issue to another repo")
     s.add_argument("issue"); s.add_argument("--project", help="configured project name"); s.add_argument("--repo", help="owner/name")
     s.add_argument("--notes", help="handoff notes (text or a file path) for the next agent"); s.set_defaults(f=cmd_move)
+    s = sub.add_parser("plan-done", help="(agent) planning finished; switch to the implementation model"); s.add_argument("issue"); s.set_defaults(f=cmd_plan_done)
     s = sub.add_parser("review", help="(agent) request an independent code review before the PR"); s.add_argument("issue"); s.set_defaults(f=cmd_review)
     s = sub.add_parser("review-done", help="(reviewer) hand the finished review back"); s.add_argument("issue"); s.set_defaults(f=cmd_review_done)
     s = sub.add_parser("peek", help="show what an issue's agent is doing"); s.add_argument("issue")
@@ -1055,7 +1134,7 @@ def main():
     s = sub.add_parser("reply", help="deliver the user's answer to an agent"); s.add_argument("text"); s.add_argument("--issue"); s.set_defaults(f=cmd_reply)
     sub.add_parser("status", help="show projects and issues").set_defaults(f=cmd_status)
     a = ap.parse_args()
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    (STATE_DIR / "briefs").mkdir(parents=True, exist_ok=True)
     a.f(a)
 
 

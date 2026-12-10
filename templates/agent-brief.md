@@ -35,6 +35,9 @@ never sent to Telegram. Write one at each step boundary (A→B→C→C2→D).
 
 ## Workflow
 
+Steps A–B are **planning**: you start on a stronger model, so put the hard thinking here (finding gaps, edge cases,
+questions, the design). Steps C–E run on a faster, cheaper model in this same session, so leave it a clear plan.
+
 ### A. Analyze
 1. Read the issue, then explore the codebase enough to understand where and how the change fits.
    If the repo has `.issue-pilot.md` or `AGENTS.md`/`CLAUDE.md`, read and follow them.
@@ -43,8 +46,9 @@ never sent to Telegram. Write one at each step boundary (A→B→C→C2→D).
    `issue-pilot move {{id}} --project <name> --notes <file>` (or `--repo owner/name` for an unlisted repo),
    then end your turn and stop. A new agent continues in that repo with your notes.
    If it's ambiguous which repo (or several repos need changes), ask, with the repo choice as a decision.
-3. List open questions: ambiguous requirements, missing acceptance criteria, design choices with real trade-offs.
-   If any are material, ask (see above) and wait. Repeat until aligned.
+3. Look for gaps: ambiguous requirements, missing or untestable acceptance criteria, edge cases, conflicts with existing
+   code, migrations or data impact, design choices with real trade-offs. If any are material, ask (see above) and wait.
+   Repeat until aligned.
 
 ### B. Write the ADR
 1. Find the repo's existing ADR folder (look for `adr`, `adrs`, `decisions` under `docs/` or the root).
@@ -53,6 +57,11 @@ never sent to Telegram. Write one at each step boundary (A→B→C→C2→D).
 2. Follow the existing ADRs' numbering, filename pattern and template. If there are none, use
    `NNNN-short-title.md` with sections Status (Accepted), Context, Decision, Consequences, and a link to the Linear issue.
 3. Record what was aligned in step A. Commit it on its own: `docs(adr): {{id}} <title>`.
+4. Write the implementation plan as your reply: files to change, the steps in order, the tests to add, and the acceptance
+   criteria each step covers. Be specific; you'll follow it in step C.
+5. Run `issue-pilot plan-done {{id}}` and **end your turn**. You'll be switched to the implementation model and get a
+   message starting with "Planning done for {{id}}"; then continue with C. Don't write code before this point
+   (setting up tooling to run the existing tests is fine).
 
 ### C. Implement
 1. Implement the change following the repo's conventions. Add or update tests.

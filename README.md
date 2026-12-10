@@ -8,14 +8,14 @@ Linear issue assigned to you
    ▼
 herdr worktree named after the issue (e.g. ENG-123) ──► Hermes agent (--yolo)
    Linear ──► In Progress
- ┌ planning, on plan_model (stronger, e.g. kimi-k3.1-pro)
+ ┌ planning, on plan_model (stronger, e.g. glm-5.3)
    A. analyze, look for gaps ── wrong repo? ──► `issue-pilot move` ──► fresh agent in the right repo, with handoff notes
               ── decision needed? ──► Telegram "❓ DECISION NEEDED" ──► you reply "[ENG-123] 1A, 2B" ──► back to the agent
    B. write ADR (existing ADR folder, else docs/adrs) + implementation plan
  └ `issue-pilot plan-done` ──► same agent switched to agent_model, context kept
  ┌ implementation, on agent_model (cheap and fast, e.g. deepseek-v4.1-flash)
    C. implement + test, signed commits
-   C2. independent review ──► separate reviewer agent in a side pane (review_model, stronger, e.g. kimi-k3.1-pro)
+   C2. independent review ──► separate reviewer agent in a side pane (review_model, stronger, e.g. glm-5.3)
        checks code quality + the ticket's acceptance criteria ──► one numbered fix list ──► main agent applies it
    D. push, open PR ──► Telegram "✅ PR opened", Linear ──► In Review
    E. you comment on the PR ──► comments forwarded to the agent ──► back to C
@@ -114,15 +114,15 @@ Each issue uses two models in three phases:
 
 | Phase | Steps | Model | Setting |
 |---|---|---|---|
-| Planning | A analyze, find gaps, ask you; B ADR + implementation plan | stronger | `plan_model` (e.g. `kimi-k3.1-pro`) |
+| Planning | A analyze, find gaps, ask you; B ADR + implementation plan | stronger | `plan_model` (e.g. `glm-5.3`) |
 | Implementation | C code + tests, D PR, E review comments | cheap and fast | `agent_model` (e.g. `deepseek-v4.1-flash`) |
-| Review | C2 independent review | stronger | `review_model` (e.g. `kimi-k3.1-pro`) |
+| Review | C2 independent review | stronger | `review_model` (e.g. `glm-5.3`) |
 
 Planning and implementation are the **same agent**. When the ADR is committed and the plan written, the agent runs `issue-pilot plan-done <ID>` and ends its turn. On the next poll it's switched to `agent_model` with Hermes' `/model … --session`, so it keeps the whole conversation (your answers, the plan) and doesn't touch your global Hermes config. If an agent skips `plan-done`, it's switched anyway before the review or PR comments reach it. Set `plan_model = ""` to use `agent_model` throughout.
 
 ## Independent review (step C2)
 
-The agent doing the work is on the cheap model at this point. Before opening the PR, it commits and runs `issue-pilot review <ID>`. On the next poll, a **separate** Hermes agent opens in a pane next to it, in the same worktree, on a stronger model (`review_model`, default `kimi-k3.1-pro`). The reviewer gets only the ticket and the diff, not the implementer's reasoning, so it isn't anchored on it. It doesn't change any code. It:
+The agent doing the work is on the cheap model at this point. Before opening the PR, it commits and runs `issue-pilot review <ID>`. On the next poll, a **separate** Hermes agent opens in a pane next to it, in the same worktree, on a stronger model (`review_model`, default `glm-5.3`). The reviewer gets only the ticket and the diff, not the implementer's reasoning, so it isn't anchored on it. It doesn't change any code. It:
 
 1. checks every acceptance criterion in the ticket (Met / Partially met / Not met, with evidence),
 2. reviews the code: correctness, tests (it runs them), fit with the repo's conventions, security, readability,

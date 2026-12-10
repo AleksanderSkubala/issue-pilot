@@ -25,9 +25,9 @@ cleanup = true
 # Models (Hermes only). "" = Hermes' default model. model_provider "" = Hermes' configured provider.
 # One agent works through each issue. It plans (A: analysis, gaps, questions; B: ADR) on plan_model, then switches
 # itself to agent_model for implementation, PR and review comments (C–E), keeping its context.
-plan_model = "kimi-k3.1-pro"          # planning: stronger ("" = use agent_model throughout)
+plan_model = "glm-5.3"                # planning: stronger ("" = use agent_model throughout)
 agent_model = "deepseek-v4.1-flash"   # implementation: cheap and fast
-review_model = "kimi-k3.1-pro"        # the independent reviewer (C2): stronger
+review_model = "glm-5.3"              # the independent reviewer (C2): stronger
 model_provider = "opencode-go"
 # Independent review before the PR (step C2): a separate agent reviews the code and the ticket's acceptance criteria
 review = true

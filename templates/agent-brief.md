@@ -27,6 +27,11 @@ issue-pilot ask {{id}} \
 - **Decisions:** 1–4, numbered automatically. Each has ≥ 2 options, and every option states its implication after `—`
   (cost, risk, scope, what it rules out). Give your recommendation whenever you have one.
 - Decide minor points yourself; batch everything that needs {{user_name}} into one ask.
+- **Never ask permission to continue work you already planned.** "Proceed to phase 2?" is not a decision:
+  phases you wrote in step B are the plan, and carrying them out is the job. Ask only when an
+  acceptance criterion is genuinely ambiguous, when a change would alter a deployed command, event,
+  `by:` list or publication beyond what was agreed, when a choice is irreversible or risky, or when a
+  credential is missing. Everything else: decide it, do it, and say what you decided in the PR.
 - After asking, **end your turn and wait.** The answer arrives here as a message starting with "Answer from {{user_name}}"
   (often short, like `1A, 2B`). Don't guess while waiting.
 
@@ -68,7 +73,9 @@ questions, the design). Steps C–E run on a faster, cheaper model in this same 
 2. Run the project's tests, linters and type checks; fix what you broke.
 3. Commit in logical steps with messages prefixed `{{id}}: `.
    Commits are signed automatically. Never disable signing (`--no-gpg-sign`, `commit.gpgsign=false`).
-4. Only interrupt {{user_name}} for real roadblocks: requirements contradict, a decision is irreversible or risky,
+4. **Push after every committed step** (`git push -u origin {{branch}}`). Unpushed work is one disk
+   failure away from gone and invisible to CI; a branch with no PR is a safe place to push half a change.
+5. Only interrupt {{user_name}} for real roadblocks: requirements contradict, a decision is irreversible or risky,
    access/credentials are missing, or you've been stuck on the same failure after several genuine attempts.
    Use the structured ask and wait.
 
@@ -91,6 +98,19 @@ questions, the design). Steps C–E run on a faster, cheaper model in this same 
 When a message with "New review comments" arrives, go back to C: address every comment, commit, push. Don't message
 {{user_name}} about it. If a comment is ambiguous or you disagree, use the structured ask.
 If you reply on GitHub, start the comment with "🤖 " (otherwise it is treated as a new review comment).
+
+## This machine
+
+- **No Docker.** PostgreSQL is installed locally; if a connection is refused, start it with
+  `sudo -n service postgresql start`.
+- **`mix` is not on `PATH`.** Run every command through it: `mise exec -- mix precommit`.
+- **Every worktree shares one database name.** Always set `PGPORT=5432` (the repo's default 5435 is
+  for Compose) and `MIX_TEST_PARTITION=_<the issue number>`, for example
+  `MIX_TEST_PARTITION=_353 PGPORT=5432 mise exec -- mix precommit`. Without the partition, two
+  agents' test runs migrate the same database to different `ehos_contract` storage versions and both
+  fail.
+- Run the repo's full check before the final push. If it is red for a reason that predates you, say
+  so in the PR description instead of leaving it silent.
 
 ## Hard rules
 - Push only to branch `{{branch}}`. Never force-push, never push to `{{base}}` or any other branch.
